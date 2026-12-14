@@ -732,9 +732,9 @@ export function apply(ctx, config = {}) {
   // Command names are bare (`vm`, not `/vm`): the loader validates them against
   // /^[a-z][a-z0-9_-]*$/ and the UI adds the slash.
   const commandText = {
-    vm: 'Open the "Virtual machines" panel (VM list, presets, backend settings).',
-    'vm-backend': 'Open the VM panel on its Backend settings tab.',
-    'vm-grant': 'Open the VM panel on its Grants tab.',
+    vm: 'The "Virtual machines" panel lives in the left sidebar: open it to see VMs, preset disks, backend settings, grants and the audit trail.',
+    'vm-backend': 'Backend settings live in the "Virtual machines" panel (left sidebar) on the Backend tab.',
+    'vm-grant': 'Cross-session grants live in the "Virtual machines" panel (left sidebar) on the Grants tab.',
   }
   for (const [name, text] of Object.entries(commandText)) {
     ctx.effect(
@@ -790,9 +790,23 @@ export function apply(ctx, config = {}) {
               if (rejectUnauthorized(request, response)) return
               const session = queryOf(request).get('session') ?? ''
               try {
-                const status = await call(session, ['status'])
-                const vms = await call(session, ['vm', 'list', '--owner', 'all', '--limit', '200'])
+                // `--as-user` marks the caller as the authenticated human at the
+                // console, so the panel can list every session's VMs and every
+                // grant. The cookie check above is what makes that safe.
+                const status = await call(session, ['status', '--as-user'])
+                const vms = await call(session, [
+                  'vm',
+                  'list',
+                  '--owner',
+                  'all',
+                  '--limit',
+                  '200',
+                  '--as-user',
+                ])
                 const presets = await call(session, ['preset', 'list', '--limit', '200'])
+                const grants = await call(session, ['auth', 'list', '--all', '--as-user'])
+                const audit = await call(session, ['audit', 'list', '--limit', '40'])
+                const backends = await call(session, ['backend', 'list'])
                 sendJson(response, 200, {
                   ok: true,
                   data: {
@@ -803,6 +817,9 @@ export function apply(ctx, config = {}) {
                     vm_counts: status?.vm_counts ?? null,
                     vms: vms?.vms ?? [],
                     presets: presets?.presets ?? [],
+                    grants: grants?.grants ?? [],
+                    audit: audit?.records ?? [],
+                    backends: backends?.backends ?? [],
                   },
                 })
               } catch (error) {

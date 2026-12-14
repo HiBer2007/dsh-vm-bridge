@@ -24,6 +24,16 @@
 - **DSH 插件**：DSH → **Plugins** → **Add plugin** 选择本仓库的 `plugin/` 目录（或 `plugin_manager install_bundle`）；安装后首次打开插件「后端设置」页完成后端选择向导（默认 Hyper-V）。
 - **Kernel / CLI**：CMake 构建 `kernel/`（MSVC 或 MinGW-w64，C++20），产物 `vmbridge.exe` 可独立调用；`vmbridge mcp` 提供 stdio MCP 服务器，可接入任意 MCP 客户端。
 
+## 三种使用方式
+
+| 方式 | 入口 | 说明 |
+|---|---|---|
+| CLI | `vmbridge <group> <verb>` | 全部能力，JSON 信封输出 |
+| MCP | `vmbridge mcp` | 20 个 `vm_*` 工具，与 CLI 同一条实现 |
+| DSH 插件 | 左侧栏「虚拟机」面板 | 20 个工具 + 管理界面（监视/列表/预设/后端/授权/审计）+ 受鉴权的画面路由 |
+
+插件面板的六个页签：**监视**（VM 卡片 + 画面 + 沙箱倒计时）、**虚拟机列表**（跨会话可见，含属主）、**预设磁盘**、**后端设置**（能力矩阵与所需权限）、**授权管理**、**操作审计**（含每次调用的 purpose）。
+
 ## 文件表
 
 | 路径 | 说明 |

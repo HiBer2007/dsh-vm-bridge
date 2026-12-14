@@ -1044,14 +1044,21 @@ Json cmd_audit_list(Context& ctx, const Args& args) {
 }
 
 Json cmd_auth_list(Context& ctx, const Args& args) {
-  const std::string owner = args.get("owner", ctx.session);
+  // `--all` is the UI's view: every grant, cross-session, for the human at the
+  // console. An agent session may only see its own grants.
+  if (args.flag("all") && !ctx.user_context) {
+    fail(ErrorCode::NoGrant,
+         "Listing every grant requires the user context; an agent session sees its own",
+         {{"hint", "use `auth list` without --all from a session"}});
+  }
+  const std::string owner = args.flag("all") ? std::string() : args.get("owner", ctx.session);
   Json grants = Json::array();
   for (const auto& grant : ctx.store->grant_list(owner)) {
     grants.push_back(grant_record_to_json(grant));
   }
   Json out = Json::object();
   out["grants"] = std::move(grants);
-  out["owner_session"] = owner;
+  out["owner_session"] = owner.empty() ? Json("all") : Json(owner);
   return out;
 }
 
@@ -1769,7 +1776,12 @@ std::unique_ptr<Context> make_context(const Paths& probe_paths, const Args& args
     const char* env_dsh = std::getenv("VMBRIDGE_DSH");
     ctx->dsh_mode = env_dsh != nullptr && std::string(env_dsh) == "1";
   }
-  ctx->user_context = !ctx->explicit_session && !ctx->dsh_mode;
+  // A human at the console sees everything. The DSH plugin reaches the kernel
+  // through authenticated browser routes, which pass `--as-user` after the cookie
+  // check — so the UI can list every session's VMs without granting the agent
+  // anything.
+  ctx->user_context =
+      !ctx->explicit_session || args.flag("as-user");
   // The elevated child of `privilege elevate` must observe the real token, never
   // a simulated one inherited from the launcher's environment.
   if (args.flag("privilege-elevated")) set_fake_token_suppressed(true);
