@@ -13,6 +13,8 @@
 #include "backends/common.hpp"
 #include "core/paths.hpp"
 #include "core/store.hpp"
+#include "rfb/client.hpp"
+#include "rfb/server.hpp"
 #include "util/error.hpp"
 #include "util/hash.hpp"
 #include "util/text.hpp"
@@ -173,6 +175,63 @@ class MockBackend final : public Backend {
     }
     out << child.dump(2);
     return child_path_utf8;
+  }
+
+  // -- screen and input --------------------------------------------------
+  // The mock screen is a real RFB round-trip: an in-process test server serves a
+  // deterministic frame and the production RFB client decodes it, so the whole
+  // capture path is exercised without a hypervisor.
+  bool supports_screen() const override { return true; }
+
+  rfb::ScreenFrame screenshot(const BackendEnv& env, const std::string& ref) override {
+    const Json document = load(env, ref);
+    const std::string name = document.value("name", std::string("mock"));
+    const std::string digest = hash::sha256_hex(name);
+    const auto seed = static_cast<std::uint8_t>(
+        digest.empty() ? 0x5A : std::stoul(digest.substr(0, 2), nullptr, 16));
+
+    rfb::TestServer server(320, 240, 1, seed);
+    server.start();
+    rfb::Client client;
+    try {
+      client.connect("127.0.0.1", server.port(), 5000);
+      client.handshake();
+      rfb::ScreenFrame frame = client.capture();
+      client.close();
+      server.stop();
+      return frame;
+    } catch (...) {
+      client.close();
+      server.stop();
+      throw;
+    }
+  }
+
+  void send_input(const BackendEnv& env, const std::string& ref,
+                  const InputEvent& event) override {
+    Json document = load(env, ref);
+    Json log = document.contains("inputs") && document["inputs"].is_array()
+                   ? document["inputs"]
+                   : Json::array();
+    if (log.size() >= 100) log.erase(log.begin());
+    Json entry = input_event_to_json(event);
+    entry["at"] = text::now_iso8601();
+    log.push_back(std::move(entry));
+    document["inputs"] = log;
+    document["updated_at"] = text::now_iso8601();
+    write(env, ref, document);
+  }
+
+  Json connect_info(const BackendEnv& env, const std::string& ref) override {
+    (void)env;
+    Json out = Json::object();
+    out["kind"] = "mock";
+    out["address"] = Json(nullptr);
+    out["backend_ref"] = ref;
+    out["note"] =
+        "The mock backend has no real console; use `screen capture` to read its "
+        "synthetic framebuffer.";
+    return out;
   }
 
  private:

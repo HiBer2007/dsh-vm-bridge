@@ -65,6 +65,63 @@ std::string Backend::create_child_disk(const BackendEnv& env,
        {{"backend", id()}, {"milestone", "M7"}, {"code", "BACKEND_UNSUPPORTED"}});
 }
 
+Json input_event_to_json(const InputEvent& event) {
+  Json out = Json::object();
+  switch (event.kind) {
+    case InputEvent::Kind::Move: out["kind"] = "move"; break;
+    case InputEvent::Kind::Click: out["kind"] = "click"; break;
+    case InputEvent::Kind::Wheel: out["kind"] = "wheel"; break;
+    case InputEvent::Kind::Text: out["kind"] = "text"; break;
+    case InputEvent::Kind::Key: out["kind"] = "key"; break;
+    case InputEvent::Kind::Combo: out["kind"] = "combo"; break;
+  }
+  out["x"] = event.x;
+  out["y"] = event.y;
+  if (event.kind == InputEvent::Kind::Wheel) {
+    out["dx"] = event.dx;
+    out["dy"] = event.dy;
+  }
+  if (event.kind == InputEvent::Kind::Click) {
+    switch (event.button) {
+      case rfb::MouseButton::Left: out["button"] = "left"; break;
+      case rfb::MouseButton::Middle: out["button"] = "middle"; break;
+      case rfb::MouseButton::Right: out["button"] = "right"; break;
+    }
+    out["double"] = event.double_click;
+  }
+  if (event.kind == InputEvent::Kind::Text) out["text"] = event.text;
+  if (event.kind == InputEvent::Kind::Key) out["key"] = event.key;
+  if (event.kind == InputEvent::Kind::Combo) out["combo"] = event.combo;
+  return out;
+}
+
+rfb::ScreenFrame Backend::screenshot(const BackendEnv& env, const std::string& ref) {
+  (void)env;
+  (void)ref;
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + id() + "' cannot capture the screen yet (planned milestone M7)",
+       {{"backend", id()}, {"milestone", "M7"}});
+}
+
+void Backend::send_input(const BackendEnv& env, const std::string& ref,
+                         const InputEvent& event) {
+  (void)env;
+  (void)ref;
+  (void)event;
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + id() + "' cannot inject input yet (planned milestone M7)",
+       {{"backend", id()}, {"milestone", "M7"}});
+}
+
+Json Backend::connect_info(const BackendEnv& env, const std::string& ref) {
+  (void)env;
+  (void)ref;
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + id() + "' cannot describe a remote connection yet "
+       "(planned milestone M7)",
+       {{"backend", id()}, {"milestone", "M7"}});
+}
+
 Json Backend::describe(const BackendEnv& env) const {  Json out = Json::object();
   out["id"] = id();
   out["display_name"] = I18n::instance().t(std::string("backend.") + id(), id());

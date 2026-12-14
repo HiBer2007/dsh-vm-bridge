@@ -413,6 +413,75 @@ try {
       -not (Test-Path -LiteralPath $file) -and $after.json.error.code -eq 'NOT_FOUND'
   }
 
+  # ---- screen and input (M3) ----------------------------------------------
+  Check 'screen capture writes a PNG of the VM framebuffer' {
+    $vm = Invoke-Vmbridge @('vm', 'create', '--name', 'screen-target', '--disposition',
+      'persistent')
+    $script:screenVmId = $vm.json.data.id
+    $out = Join-Path $script:Root 'capture.png'
+    $r = Invoke-Vmbridge @('screen', 'capture', '--id', $script:screenVmId, '--out', $out)
+    $bytes = [System.IO.File]::ReadAllBytes($out)
+    $r.exit -eq 0 -and $r.json.data.width -eq 320 -and $r.json.data.height -eq 240 -and
+      $bytes.Length -gt 100 -and $bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50 -and
+      $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47
+  }
+
+  Check 'screen capture defaults to a path under the image store' {
+    $r = Invoke-Vmbridge @('screen', 'capture', '--id', $script:screenVmId)
+    $r.exit -eq 0 -and (Test-Path -LiteralPath $r.json.data.path) -and
+      $r.json.data.path.Contains('screens')
+  }
+
+  Check 'screen stream writes the requested number of frames' {
+    $dir = Join-Path $script:Root 'frames'
+    $r = Invoke-Vmbridge @('screen', 'stream', '--id', $script:screenVmId, '--frames', '2',
+      '--interval-ms', '0', '--out-dir', $dir)
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter *.png -ErrorAction SilentlyContinue)
+    $r.exit -eq 0 -and $r.json.data.frames.Count -eq 2 -and $files.Count -eq 2
+  }
+
+  Check 'input send accepts pointer, click, text and combo in one call' {
+    $r = Invoke-Vmbridge @('input', 'send', '--id', $script:screenVmId, '--move', '10,20',
+      '--click', 'left', '--text', 'hi', '--combo', 'ctrl+s')
+    $kinds = @($r.json.data.events | ForEach-Object { $_.kind })
+    $r.exit -eq 0 -and $r.json.data.accepted -eq $true -and $r.json.data.count -eq 4 -and
+      ($kinds -contains 'move') -and ($kinds -contains 'click') -and
+      ($kinds -contains 'text') -and ($kinds -contains 'combo') -and
+      (($r.json.data.events | Where-Object { $_.kind -eq 'move' }).x -eq 10) -and
+      (($r.json.data.events | Where-Object { $_.kind -eq 'move' }).y -eq 20)
+  }
+
+  Check 'input send rejects a call with no action' {
+    $r = Invoke-Vmbridge @('input', 'send', '--id', $script:screenVmId)
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'input send rejects malformed coordinates' {
+    $r = Invoke-Vmbridge @('input', 'send', '--id', $script:screenVmId, '--move', 'abc')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'connect info describes the mock transport' {
+    $r = Invoke-Vmbridge @('connect', 'info', '--id', $script:screenVmId)
+    $r.exit -eq 0 -and $r.json.data.kind -eq 'mock' -and
+      $r.json.data.capabilities.screenshot -eq 'full'
+  }
+
+  Check 'screen capture on an unknown VM is NOT_FOUND' {
+    $r = Invoke-Vmbridge @('screen', 'capture', '--id', 'ffffffffffff')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'input and screen operations are audited with their purpose' {
+    [void](Invoke-Vmbridge @('input', 'send', '--id', $script:screenVmId, '--key', 'enter',
+      '--purpose', 'press enter to confirm'))
+    $r = Invoke-Vmbridge @('audit', 'list', '--limit', '20')
+    $purposes = @($r.json.data.records | ForEach-Object { $_.purpose })
+    $ops = @($r.json.data.records | ForEach-Object { $_.op })
+    $r.exit -eq 0 -and ($purposes -contains 'press enter to confirm') -and
+      ($ops -contains 'input.send') -and ($ops -contains 'screen.capture')
+  }
+
   # ---- privilege elevation round-trip (M1) --------------------------------
   # Both hooks stay set across the whole check: the refusal must come from a
   # simulated non-elevated token, and the elevated child must still satisfy the

@@ -31,8 +31,10 @@
 #include "core/privilege.hpp"
 #include "core/session.hpp"
 #include "core/store.hpp"
+#include "rfb/client.hpp"
 #include "util/args.hpp"
 #include "util/error.hpp"
+#include "util/png.hpp"
 #include "util/process.hpp"
 #include "util/text.hpp"
 
@@ -1066,6 +1068,277 @@ Json cmd_auth_list(Context& ctx, const Args& args) {
 }
 
 // ---------------------------------------------------------------------------
+// Commands: screen and input (M3)
+// ---------------------------------------------------------------------------
+
+struct ScreenTarget {
+  VmRecord vm;
+  Backend* backend = nullptr;
+};
+
+ScreenTarget resolve_screen_target(Context& ctx, const Args& args, const char* op) {
+  const std::string id = require_option(args, "id");
+  ScreenTarget target;
+  target.vm = load_vm(ctx, id, op);
+
+  Backend* backend = ctx.registry->find(target.vm.backend);
+  if (backend == nullptr) {
+    fail(ErrorCode::BackendUnsupported, "VM references an unknown backend: " +
+                                             target.vm.backend,
+         {{"vm_id", target.vm.id}, {"backend", target.vm.backend}});
+  }
+  if (!backend->implemented() || !backend->supports_screen()) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' cannot provide a screen or input yet "
+         "(planned milestone M7)",
+         {{"backend", backend->id()},
+          {"vm_id", target.vm.id},
+          {"screenshot",
+           screenshot_level_name(backend->capabilities().screenshot)}});
+  }
+  target.backend = backend;
+  return target;
+}
+
+std::string make_screen_path(const Context& ctx, const std::string& vm_id,
+                             const std::string& suffix) {
+  std::error_code ec;
+  const auto dir = ctx.paths.images_dir / "screens";
+  std::filesystem::create_directories(dir, ec);
+  const std::string stamp =
+      text::replace_all(text::replace_all(text::now_iso8601(), ":", "-"), ".", "-");
+  return path_to_utf8(dir / (vm_id + "-" + stamp + suffix));
+}
+
+Json cmd_screen_capture(Context& ctx, const Args& args) {
+  const ScreenTarget target = resolve_screen_target(ctx, args, "screenshot");
+  gate_privilege(ctx, target.backend, "screenshot");
+
+  const PrivilegeLevel required = target.backend->required_privilege("screenshot");
+  Json privileges = privilege_snapshot(ctx.token, required);
+  Json audit_args = Json::object();
+  audit_args["vm_id"] = target.vm.id;
+  Operation operation(ctx, "screen.capture", target.vm.id, args.get("purpose"),
+                      audit_args);
+
+  rfb::ScreenFrame frame;
+  try {
+    frame = target.backend->screenshot(ctx.env(), target.vm.backend_ref);
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  std::string out = args.get("out");
+  if (out.empty()) out = make_screen_path(ctx, target.vm.id, ".png");
+
+  std::size_t bytes = 0;
+  try {
+    bytes = png::write_png(path_from_utf8(out), frame);
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  Json result = Json::object();
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["path"] = out;
+  result["width"] = frame.width;
+  result["height"] = frame.height;
+  result["bytes"] = bytes;
+  operation.success(result, privileges);
+  return result;
+}
+
+Json cmd_screen_stream(Context& ctx, const Args& args) {
+  const ScreenTarget target = resolve_screen_target(ctx, args, "screenshot");
+  gate_privilege(ctx, target.backend, "screenshot");
+
+  const int frames = std::max(1, args.get_int("frames", 3));
+  const int interval_ms = std::max(0, args.get_int("interval-ms", 300));
+  std::string out_dir = args.get("out-dir");
+  if (out_dir.empty()) {
+    out_dir = path_to_utf8(ctx.paths.images_dir / "screens" / target.vm.id);
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(path_from_utf8(out_dir), ec);
+  if (ec) {
+    fail(ErrorCode::Internal, "Cannot create the frame directory",
+         {{"path", out_dir}, {"reason", ec.message()}});
+  }
+
+  Json written = Json::array();
+  int width = 0;
+  int height = 0;
+  for (int index = 0; index < frames; ++index) {
+    const rfb::ScreenFrame frame =
+        target.backend->screenshot(ctx.env(), target.vm.backend_ref);
+    width = frame.width;
+    height = frame.height;
+    const auto frame_path =
+        path_from_utf8(out_dir) / ("frame-" + std::to_string(index) + ".png");
+    const std::size_t bytes = png::write_png(frame_path, frame);
+    written.push_back(Json{{"path", path_to_utf8(frame_path)}, {"bytes", bytes}});
+    if (index + 1 < frames && interval_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+    }
+  }
+
+  ctx.store->audit_add(ctx.session, target.vm.id, "screen.stream", args.get("purpose"),
+                       Json{{"frames", frames}},
+                       Json{{"written", written.size()}},
+                       privilege_snapshot(ctx.token,
+                                          target.backend->required_privilege("screenshot")));
+
+  Json out = Json::object();
+  out["vm_id"] = target.vm.id;
+  out["backend"] = target.backend->id();
+  out["dir"] = out_dir;
+  out["frames"] = std::move(written);
+  out["width"] = width;
+  out["height"] = height;
+  out["note"] =
+      "File frames for now; the DSH plugin streams the same frames over a "
+      "WebSocket in milestone M5.";
+  return out;
+}
+
+Json cmd_connect_info(Context& ctx, const Args& args) {
+  const ScreenTarget target = resolve_screen_target(ctx, args, "connect");
+  gate_privilege(ctx, target.backend, "connect");
+
+  Json out = target.backend->connect_info(ctx.env(), target.vm.backend_ref);
+  out["vm_id"] = target.vm.id;
+  out["backend"] = target.backend->id();
+  out["capabilities"] = capabilities_to_json(target.backend->capabilities());
+  ctx.store->audit_add(ctx.session, target.vm.id, "connect.info", args.get("purpose"),
+                       Json::object(), Json{{"kind", out.value("kind", std::string())}},
+                       privilege_snapshot(ctx.token,
+                                          target.backend->required_privilege("connect")));
+  return out;
+}
+
+Json cmd_input_send(Context& ctx, const Args& args) {
+  const ScreenTarget target = resolve_screen_target(ctx, args, "input");
+  gate_privilege(ctx, target.backend, "input");
+
+  std::vector<InputEvent> events;
+  int pointer_x = args.get_int("x", 0);
+  int pointer_y = args.get_int("y", 0);
+
+  // Coordinates use the unambiguous "x,y" form: the argv parser would otherwise
+  // have to guess whether the token after --move is a coordinate or a command.
+  const auto parse_pair = [](const std::string& spec, int* first, int* second) {
+    const auto parts = text::split(spec, ',');
+    if (parts.empty() || parts[0].empty()) {
+      fail(ErrorCode::InvalidArgument, "Expected coordinates as <x>,<y>",
+           {{"value", spec}});
+    }
+    try {
+      *first = std::stoi(text::trim(parts[0]));
+      if (parts.size() >= 2 && !parts[1].empty()) *second = std::stoi(text::trim(parts[1]));
+    } catch (...) {
+      fail(ErrorCode::InvalidArgument, "Coordinates must be integers",
+           {{"value", spec}});
+    }
+  };
+
+  if (args.has("move")) {
+    InputEvent event;
+    event.kind = InputEvent::Kind::Move;
+    parse_pair(args.get("move"), &event.x, &event.y);
+    pointer_x = event.x;
+    pointer_y = event.y;
+    events.push_back(event);
+  }
+
+  if (args.has("click")) {
+    const std::string button = text::to_lower(args.get("click", "left"));
+    InputEvent event;
+    event.kind = InputEvent::Kind::Click;
+    event.x = pointer_x;
+    event.y = pointer_y;
+    event.double_click = args.flag("double");
+    if (button == "left") {
+      event.button = rfb::MouseButton::Left;
+    } else if (button == "right") {
+      event.button = rfb::MouseButton::Right;
+    } else if (button == "middle") {
+      event.button = rfb::MouseButton::Middle;
+    } else {
+      fail(ErrorCode::InvalidArgument, "--click must be left, right or middle",
+           {{"option", "click"}, {"value", button}});
+    }
+    events.push_back(event);
+  }
+
+  if (args.has("wheel")) {
+    InputEvent event;
+    event.kind = InputEvent::Kind::Wheel;
+    event.x = pointer_x;
+    event.y = pointer_y;
+    parse_pair(args.get("wheel"), &event.dx, &event.dy);
+    events.push_back(event);
+  }
+
+  if (const auto value = args.maybe("text"); value && !value->empty()) {
+    InputEvent event;
+    event.kind = InputEvent::Kind::Text;
+    event.text = *value;
+    events.push_back(event);
+  }
+
+  if (const auto value = args.maybe("key"); value && !value->empty()) {
+    InputEvent event;
+    event.kind = InputEvent::Kind::Key;
+    event.key = *value;
+    events.push_back(event);
+  }
+
+  if (const auto value = args.maybe("combo"); value && !value->empty()) {
+    InputEvent event;
+    event.kind = InputEvent::Kind::Combo;
+    event.combo = *value;
+    events.push_back(event);
+  }
+
+  if (events.empty()) {
+    fail(ErrorCode::InvalidArgument,
+         "Nothing to send: pass --move, --click, --wheel, --text, --key or --combo",
+         {{"hint", "vmbridge input send --id <vm> --move 100 200 --click left"}});
+  }
+
+  const PrivilegeLevel required = target.backend->required_privilege("input");
+  Json privileges = privilege_snapshot(ctx.token, required);
+  Json audit_args = Json::object();
+  audit_args["vm_id"] = target.vm.id;
+  audit_args["events"] = Json::array();
+  for (const auto& event : events) audit_args["events"].push_back(input_event_to_json(event));
+
+  Operation operation(ctx, "input.send", target.vm.id, args.get("purpose"), audit_args);
+  try {
+    for (const auto& event : events) {
+      target.backend->send_input(ctx.env(), target.vm.backend_ref, event);
+    }
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  Json result = Json::object();
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["accepted"] = true;
+  result["count"] = static_cast<int>(events.size());
+  Json delivered = Json::array();
+  for (const auto& event : events) delivered.push_back(input_event_to_json(event));
+  result["events"] = std::move(delivered);
+  operation.success(result, privileges);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // Commands: cross-session authorization (M1)
 // ---------------------------------------------------------------------------
 
@@ -1626,8 +1899,32 @@ int run(const std::vector<std::string>& tokens) {
         }
       } else if (group == "janitor") {
         data = cmd_janitor(*ctx, effective);
-      } else if (group == "screen" || group == "input" || group == "connect") {
-        not_implemented(group, "M3");
+      } else if (group == "screen") {
+        const std::string& sub = need_verb("screen");
+        if (sub == "capture") {
+          data = cmd_screen_capture(*ctx, effective);
+        } else if (sub == "stream") {
+          data = cmd_screen_stream(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown screen subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "input") {
+        const std::string& sub = need_verb("input");
+        if (sub == "send") {
+          data = cmd_input_send(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown input subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "connect") {
+        const std::string& sub = need_verb("connect");
+        if (sub == "info") {
+          data = cmd_connect_info(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown connect subcommand: " + sub,
+               {{"verb", sub}});
+        }
       } else if (group == "mcp") {
         not_implemented("mcp", "M4");
       } else {

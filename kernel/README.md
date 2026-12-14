@@ -14,8 +14,8 @@ plan; this file documents how to build, run and test what exists today.
 | M0 | skeleton, CLI dispatch, JSON/error contract, SQLite store, mock backend, token probe + privilege gate, tests | **done** |
 | M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
 | M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
-| M3 | screen capture and input injection (RFB) | next |
-| M4 | `vmbridge mcp` stdio server | planned |
+| M3 | screen capture and input injection: RFB 3.8 client, in-process test RFB server, PNG via WIC | **done** |
+| M4 | `vmbridge mcp` stdio server | next |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | planned |
 
 Backends other than `mock` currently report availability but refuse operations
@@ -75,6 +75,12 @@ vmbridge preset register --id <ns:name> --title <t> --summary <s> --detail <d>
                      [--tag <t>]... [--compat <backend>]...
 vmbridge preset import --file <image> --id <ns:name> --title ... --summary ... --detail ...
 vmbridge preset remove --id <ns:name> --yes
+vmbridge screen capture <id> [--out <png>]
+vmbridge screen stream <id> [--frames N] [--interval-ms N] [--out-dir <dir>]
+vmbridge input send <id> [--move x,y] [--click left|middle|right [--double]]
+                         [--wheel dx,dy] [--text <ascii>] [--key <name>]
+                         [--combo ctrl+alt+del]
+vmbridge connect info <id>
 vmbridge auth grant --to <session> (--vm <id> | --all) [--until <iso|+2h>] [--yes] [--note <t>]
 vmbridge auth revoke [--id <id>] [--session <grantee>] [--vm <id>]
 vmbridge auth list|requests
@@ -128,6 +134,39 @@ vmbridge auth revoke --id <grant-id>
   refused rather than silently granting.
 * `--until` accepts an ISO-8601 UTC instant or a relative duration; expired grants
   stop working immediately and are purged by the janitor.
+
+## Screen and input (M3)
+
+The kernel speaks RFB (VNC) 3.8 itself, so the same code serves QEMU, PVE,
+VirtualBox and any VMware instance with its built-in VNC enabled.
+
+* **Capture**: `screen capture <id> [--out <png>]` returns the frame size and the
+  file path; the default path is `images\screens\<vm>-<timestamp>.png`.
+* **Stream**: `screen stream` writes N frames as files. The DSH plugin streams the
+  same frames over a WebSocket in M5.
+* **Input**: `input send` accepts pointer, click, wheel, text, key and combo
+  actions in one call and reports the accepted event list.
+* **Connect**: `connect info` describes how a human would attach (RDP/VNC/noVNC
+  for real backends; the mock answers that it has no console).
+
+Details worth knowing:
+
+| Topic | Behaviour |
+|---|---|
+| Encodings | `Raw` only — universally implemented; correctness beats bandwidth |
+| Pixel format | 32bpp true colour, R/G/B at shifts 16/8/0 → raw bytes are BGRA, matching the frame buffer with no swizzling |
+| Auth | None only; a server demanding a password fails with a clear error |
+| Coordinates | `--move 10,20` (comma form). The argv parser cannot disambiguate `--move 10 20` from a following command, so the pair is explicit |
+| Text | ASCII only for now; upper case inserts Shift automatically. Unknown keys are rejected with `INVALID_ARGUMENT` |
+| Combos | `ctrl+alt+del`, `ctrl+s`, `alt+f4` — modifiers are pressed in order and released in reverse |
+| Wheel | RFB buttons 4/5, `dx` is the step count (negative scrolls down) |
+
+The **test RFB server** (`rfb::TestServer`) speaks the server side in-process. The
+mock backend captures through it, so `screen capture` performs a real TCP
+handshake, update decode and PNG encode without any hypervisor. The same server
+records pointer/key events, which is how input injection is verified.
+
+PNG encoding uses the Windows Imaging Component (32bpp BGRA in, PNG out).
 
 ## Preset disks (M2)
 

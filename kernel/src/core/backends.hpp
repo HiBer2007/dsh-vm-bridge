@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/privilege.hpp"
+#include "rfb/frame.hpp"
 #include "util/error.hpp"
 #include "util/json.hpp"
 
@@ -57,6 +58,32 @@ struct BackendEnv {
   const Paths* paths = nullptr;
   Store* store = nullptr;
 };
+
+// One input action requested by a caller. The kernel translates CLI flags and
+// tool parameters into these; the backend decides how to deliver them.
+struct InputEvent {
+  enum class Kind {
+    Move,
+    Click,
+    Wheel,
+    Text,
+    Key,
+    Combo,
+  };
+
+  Kind kind = Kind::Move;
+  int x = 0;
+  int y = 0;
+  int dx = 0;
+  int dy = 0;
+  rfb::MouseButton button = rfb::MouseButton::Left;
+  bool double_click = false;
+  std::string text;
+  std::string key;
+  std::string combo;
+};
+
+Json input_event_to_json(const InputEvent& event);
 
 // Backend contract. Every implementation owns one platform integration; the
 // kernel owns scoping, authorization, auditing and the unified JSON shape.
@@ -113,6 +140,16 @@ class Backend {
   virtual std::string create_child_disk(const BackendEnv& env,
                                         const std::string& parent_path_utf8,
                                         const std::string& child_path_utf8);
+
+  // -- screen and input (M3) -----------------------------------------------
+  virtual bool supports_screen() const { return false; }
+
+  virtual rfb::ScreenFrame screenshot(const BackendEnv& env, const std::string& ref);
+
+  virtual void send_input(const BackendEnv& env, const std::string& ref,
+                          const InputEvent& event);
+
+  virtual Json connect_info(const BackendEnv& env, const std::string& ref);
 
   // Shared JSON description used by `backend list/status`.
   Json describe(const BackendEnv& env) const;
