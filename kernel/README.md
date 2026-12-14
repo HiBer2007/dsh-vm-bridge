@@ -13,8 +13,8 @@ plan; this file documents how to build, run and test what exists today.
 |---|---|---|
 | M0 | skeleton, CLI dispatch, JSON/error contract, SQLite store, mock backend, token probe + privilege gate, tests | **done** |
 | M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
-| M2 | preset disks, read-only enforcement, differencing clones | next |
-| M3 | screen capture and input injection (RFB) | planned |
+| M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
+| M3 | screen capture and input injection (RFB) | next |
 | M4 | `vmbridge mcp` stdio server | planned |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | planned |
 
@@ -65,7 +65,16 @@ vmbridge vm list [--owner mine|all|<session>] [--state <s>] [--disposition <d>]
                  [--tag <t>] [--text <s>] [--preset ns:name] [--limit N] [--order ...]
 vmbridge vm get|state|configure|delete <id>     # id may also be passed as --id
 vmbridge vm start|stop|shutdown|pause|resume <id>
-vmbridge preset list|get ...
+vmbridge preset list [--ns <n>] [--name <s>] [--tag <t>] [--os <o>] [--arch <a>]
+                     [--backend <compat>] [--min-size <b>] [--max-size <b>]
+                     [--text <s>] [--sort created_desc|name|size_asc|size_desc] [--limit N]
+vmbridge preset get --id <ns:name>
+vmbridge preset register --id <ns:name> --title <t> --summary <s> --detail <d>
+                     (--file <image> | --from-vm <id> --yes)
+                     [--os <o>] [--arch <a>] [--format <f>] [--version <v>]
+                     [--tag <t>]... [--compat <backend>]...
+vmbridge preset import --file <image> --id <ns:name> --title ... --summary ... --detail ...
+vmbridge preset remove --id <ns:name> --yes
 vmbridge auth grant --to <session> (--vm <id> | --all) [--until <iso|+2h>] [--yes] [--note <t>]
 vmbridge auth revoke [--id <id>] [--session <grantee>] [--vm <id>]
 vmbridge auth list|requests
@@ -85,8 +94,11 @@ codes are stable upper-snake identifiers; `message` is human detail.
 `%LOCALAPPDATA%\vmbridge\` unless `--config-dir` or `VMBRIDGE_HOME` is set:
 
 ```
-state.db          SQLite: meta, vms, presets, grants, audit, backend_profile
-images\           VM disks and differencing children (M2)
+state.db          SQLite: meta, vms, presets, grants, audit, backend_profile,
+                  privilege_requests
+images\           VM disks and differencing children
+images\vms\<id>\  per-VM child disks cloned from a preset
+images\presets\   read-only preset images
 images\mock\      mock backend records (one JSON file per VM)
 ```
 
@@ -116,6 +128,49 @@ vmbridge auth revoke --id <grant-id>
   refused rather than silently granting.
 * `--until` accepts an ISO-8601 UTC instant or a relative duration; expired grants
   stop working immediately and are purged by the janitor.
+
+## Preset disks (M2)
+
+A preset is a registered, read-only disk image that sandboxes are cloned from, so
+a test machine is usable seconds after creation.
+
+**Registration** requires five fields, validated together so one call reports
+every gap (`PRESET_REQUIRED_FIELDS` with a `missing` array):
+
+| Field | Rule |
+|---|---|
+| `id` | `namespace:name`, segments `[A-Za-z0-9._-]`, at most 64 chars |
+| `title` | short display name |
+| `summary` | one line for lists |
+| `detail` | what the image contains, how to log in, what it is for |
+| `source` | `--file <image>` to import, or `--from-vm <id> --yes` to seal a VM |
+
+Optional: `--os`, `--arch`, `--format`, `--version`, `--tag` (repeatable),
+`--compat <backend>` (repeatable).
+
+**Read-only, three layers.** The stored copy gets a `READONLY` attribute, a deny-write
+ACL entry for `S-1-1-0` (write data, append, write EA, write attributes, delete),
+and — the actual guarantee — a SHA-256 digest that is re-verified before every
+use. A tampered image fails with `PRESET_INTEGRITY_FAILED` even if the protection
+was stripped.
+
+> Ordering note: the attribute must be set **before** the deny ACE and cleared
+> **after** it is removed, because the ACE also denies `FILE_WRITE_ATTRIBUTES`.
+
+**Every VM from a preset gets its own child disk** (`images\vms\<id>\disk.<format>`)
+and records its path in `config.disk_path`. The preset image itself is never
+attached writable. Backends that cannot clone report `BACKEND_UNSUPPORTED`.
+
+**Querying** covers eight dimensions: namespace, name substring, tag, os, arch,
+backend compatibility, size range and full text over title/summary/detail/tags —
+plus sort order and limit.
+
+**Removal** needs `--yes` and is refused with `PRESET_IN_USE` (listing the
+referencing VMs) while any VM still points at the preset.
+
+The mock backend models disks as JSON descriptors, so the whole pipeline —
+seal, hash, clone, verify — runs without a hypervisor; real backends implement
+`export_disk` / `create_child_disk` in M7.
 
 ## Sandbox expiry (M1)
 

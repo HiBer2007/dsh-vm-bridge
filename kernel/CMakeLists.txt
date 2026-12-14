@@ -45,11 +45,13 @@ set(VMB_SOURCES
   src/util/args.cpp
   src/util/sqlite.cpp
   src/util/process.cpp
+  src/util/hash.cpp
   src/core/i18n.cpp
   src/core/paths.cpp
   src/core/privilege.cpp
   src/core/elevation.cpp
   src/core/janitor.cpp
+  src/core/presets.cpp
   src/core/store.cpp
   src/core/session.cpp
   src/core/backends.cpp
@@ -67,7 +69,7 @@ target_link_libraries(vmb_core PUBLIC vmb_sqlite)
 
 if(WIN32)
   target_link_libraries(vmb_core PUBLIC
-    advapi32 ole32 oleaut32 uuid winhttp windowscodecs shell32 user32 shlwapi)
+    advapi32 ole32 oleaut32 uuid winhttp windowscodecs shell32 user32 shlwapi bcrypt)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -95,6 +97,7 @@ add_executable(vmbridge_tests
   tests/test_store.cpp
   tests/test_privilege.cpp
   tests/test_janitor.cpp
+  tests/test_presets.cpp
   tests/test_mock_backend.cpp)
 target_link_libraries(vmbridge_tests PRIVATE vmb_core)
 add_test(NAME unit COMMAND vmbridge_tests)

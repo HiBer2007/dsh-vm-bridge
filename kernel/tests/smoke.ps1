@@ -302,6 +302,117 @@ try {
     $r.exit -eq 0 -and $check.exit -eq 0
   }
 
+  # ---- preset disks (M2) ---------------------------------------------------
+  $script:imageDir = Join-Path $script:Root 'images\presets'
+
+  Check 'preset register rejects incomplete metadata' {
+    $r = Invoke-Vmbridge @('preset', 'register', '--id', 'tools:incomplete', '--title', 'T',
+      '--summary', 'S')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'PRESET_REQUIRED_FIELDS' -and
+      ($r.json.error.missing -contains 'detail')
+  }
+
+  Check 'preset import stores the image read-only with a digest' {
+    $image = Join-Path $script:Root 'import.vhdx'
+    Set-Content -Path $image -Value ('x' * 4096) -NoNewline
+    $r = Invoke-Vmbridge @('preset', 'import', '--file', $image, '--id', 'tools:imported',
+      '--title', 'Imported base', '--summary', 'one line summary',
+      '--detail', 'Long detail with tools and login hints', '--os', 'windows', '--arch',
+      'x64', '--tag', 'dev', '--compat', 'hyperv')
+    $script:presetId = $r.json.data.id
+    $script:presetFile = $r.json.data.file_path
+    $attrs = (Get-Item -LiteralPath $script:presetFile).Attributes
+    $r.exit -eq 0 -and $r.json.data.read_only -eq $true -and
+      $r.json.data.sha256.Length -eq 64 -and $r.json.data.size_bytes -eq 4096 -and
+      $r.json.data.vm_refs -eq 0 -and ($attrs -band [System.IO.FileAttributes]::ReadOnly)
+  }
+
+  Check 'a duplicate preset id is rejected' {
+    $image = Join-Path $script:Root 'import.vhdx'
+    $r = Invoke-Vmbridge @('preset', 'import', '--file', $image, '--id', 'tools:imported',
+      '--title', 'again', '--summary', 's', '--detail', 'd')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'ALREADY_EXISTS'
+  }
+
+  Check 'preset list answers the documented filters' {
+    $image = Join-Path $script:Root 'linux.qcow2'
+    Set-Content -Path $image -Value ('l' * 512) -NoNewline
+    [void](Invoke-Vmbridge @('preset', 'import', '--file', $image, '--id', 'tools:linux',
+      '--title', 'Linux base', '--summary', 'small cli image',
+      '--detail', 'Debian with cli tools', '--os', 'linux', '--arch', 'x64', '--tag', 'cli',
+      '--compat', 'qemu'))
+
+    $byNs = Invoke-Vmbridge @('preset', 'list', '--ns', 'tools')
+    $byOs = Invoke-Vmbridge @('preset', 'list', '--os', 'linux')
+    $byTag = Invoke-Vmbridge @('preset', 'list', '--tag', 'dev')
+    $byCompat = Invoke-Vmbridge @('preset', 'list', '--backend', 'qemu')
+    $bySize = Invoke-Vmbridge @('preset', 'list', '--min-size', '1000')
+    $byText = Invoke-Vmbridge @('preset', 'list', '--text', 'login hints')
+    $byName = Invoke-Vmbridge @('preset', 'list', '--name', 'linu')
+
+    $byNs.json.data.total -eq 2 -and $byOs.json.data.total -eq 1 -and
+      $byTag.json.data.total -eq 1 -and $byCompat.json.data.total -eq 1 -and
+      $bySize.json.data.total -eq 1 -and $byText.json.data.total -eq 1 -and
+      $byName.json.data.total -eq 1
+  }
+
+  Check 'creating a VM from a preset verifies the image and clones a child disk' {
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'from-preset', '--disposition',
+      'persistent', '--preset', $script:presetId)
+    $script:presetVmId = $r.json.data.id
+    $disk = $r.json.data.config.disk_path
+    $refs = Invoke-Vmbridge @('preset', 'get', $script:presetId)
+    $r.exit -eq 0 -and $r.json.data.preset_id -eq $script:presetId -and $disk -and
+      (Test-Path -LiteralPath $disk) -and $refs.json.data.vm_refs -eq 1 -and
+      (Get-Content -LiteralPath $disk -Raw).Contains('mock-differencing-disk')
+  }
+
+  Check 'a referenced preset cannot be removed' {
+    $r = Invoke-Vmbridge @('preset', 'remove', '--id', $script:presetId, '--yes')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'PRESET_IN_USE' -and
+      ($r.json.error.vms | Where-Object { $_.id -eq $script:presetVmId })
+  }
+
+  Check 'preset remove needs explicit confirmation' {
+    $r = Invoke-Vmbridge @('preset', 'remove', '--id', 'tools:linux')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'a tampered image is refused before a VM is created' {
+    # Strip the protection the way a privileged user could, then prove the digest
+    # check still refuses the image.
+    & icacls $script:presetFile /reset | Out-Null
+    & attrib -R $script:presetFile | Out-Null
+    Set-Content -Path $script:presetFile -Value ('y' * 4096) -NoNewline
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'tampered', '--disposition',
+      'persistent', '--preset', $script:presetId)
+    $r.exit -eq 1 -and $r.json.error.code -eq 'PRESET_INTEGRITY_FAILED' -and
+      $r.json.error.preset_id -eq $script:presetId
+  }
+
+  Check 'sealing a VM into a preset requires --yes' {
+    $r = Invoke-Vmbridge @('preset', 'register', '--from-vm', $script:presetVmId, '--id',
+      'tools:sealed', '--title', 'Sealed', '--summary', 's', '--detail', 'd')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'sealing a VM exports its disk into a new preset' {
+    $r = Invoke-Vmbridge @('preset', 'register', '--from-vm', $script:presetVmId, '--id',
+      'tools:sealed', '--title', 'Sealed base', '--summary', 'sealed from a VM',
+      '--detail', 'exported by the mock backend', '--yes')
+    $script:sealedId = $r.json.data.id
+    $r.exit -eq 0 -and $r.json.data.sha256.Length -eq 64 -and
+      (Test-Path -LiteralPath $r.json.data.file_path)
+  }
+
+  Check 'an unreferenced preset is removed together with its image' {
+    $file = (Invoke-Vmbridge @('preset', 'get', $script:sealedId)).json.data.file_path
+    $r = Invoke-Vmbridge @('preset', 'remove', '--id', $script:sealedId, '--yes')
+    $after = Invoke-Vmbridge @('preset', 'get', $script:sealedId)
+    $r.exit -eq 0 -and $r.json.data.removed -eq $true -and
+      -not (Test-Path -LiteralPath $file) -and $after.json.error.code -eq 'NOT_FOUND'
+  }
+
   # ---- privilege elevation round-trip (M1) --------------------------------
   # Both hooks stay set across the whole check: the refusal must come from a
   # simulated non-elevated token, and the elevated child must still satisfy the

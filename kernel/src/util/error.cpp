@@ -20,6 +20,7 @@ const char* error_code_name(ErrorCode code) noexcept {
     case ErrorCode::BackendError: return "BACKEND_ERROR";
     case ErrorCode::PresetRequiredFields: return "PRESET_REQUIRED_FIELDS";
     case ErrorCode::PresetInUse: return "PRESET_IN_USE";
+    case ErrorCode::PresetIntegrityFailed: return "PRESET_INTEGRITY_FAILED";
     case ErrorCode::SandboxExpired: return "SANDBOX_EXPIRED";
     case ErrorCode::SandboxOnly: return "SANDBOX_ONLY";
     case ErrorCode::ReadOnlyViolation: return "READ_ONLY_VIOLATION";
@@ -47,6 +48,7 @@ std::optional<ErrorCode> error_code_from_name(const std::string& name) noexcept 
       ErrorCode::BackendError,
       ErrorCode::PresetRequiredFields,
       ErrorCode::PresetInUse,
+      ErrorCode::PresetIntegrityFailed,
       ErrorCode::SandboxExpired,
       ErrorCode::SandboxOnly,
       ErrorCode::ReadOnlyViolation,

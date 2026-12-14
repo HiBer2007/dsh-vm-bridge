@@ -27,6 +27,7 @@
 #include "core/i18n.hpp"
 #include "core/janitor.hpp"
 #include "core/paths.hpp"
+#include "core/presets.hpp"
 #include "core/privilege.hpp"
 #include "core/session.hpp"
 #include "core/store.hpp"
@@ -553,6 +554,42 @@ Json cmd_vm_create(Context& ctx, const Args& args) {
 
   VmRecord vm;
   vm.id = text::new_id(12);
+
+  // A preset is always consumed through a writable child disk: the recorded
+  // digest is re-verified first, then the backend clones it. The preset image
+  // itself is never attached writable (PLAN §5.6).
+  PresetRecord preset;
+  const bool use_preset = !preset_id.empty();
+  if (use_preset) {
+    if (!ctx.store->preset_get(preset_id, &preset)) {
+      fail(ErrorCode::NotFound, "Preset not found: " + preset_id,
+           {{"preset_id", preset_id}});
+    }
+    std::string verify_error;
+    if (!verify_preset_file(preset, &verify_error)) {
+      fail(ErrorCode::PresetIntegrityFailed,
+           "Preset image failed verification: " + verify_error,
+           {{"preset_id", preset_id}, {"path", preset.file_path}});
+    }
+    if (!backend->capabilities().sandbox_disks) {
+      fail(ErrorCode::BackendUnsupported,
+           "Backend '" + backend->id() + "' cannot clone preset disks",
+           {{"backend", backend->id()}, {"preset_id", preset_id}});
+    }
+    const auto disk_dir = ctx.paths.images_dir / "vms" / vm.id;
+    std::error_code ec;
+    std::filesystem::create_directories(disk_dir, ec);
+    if (ec) {
+      fail(ErrorCode::Internal, "Cannot create the VM disk directory",
+           {{"path", path_to_utf8(disk_dir)}, {"reason", ec.message()}});
+    }
+    const auto child_disk = disk_dir / ("disk." + preset.format);
+    const std::string child = backend->create_child_disk(
+        ctx.env(), preset.file_path, path_to_utf8(child_disk));
+    spec.extra["disk_path"] = child;
+    spec.extra["preset_id"] = preset_id;
+  }
+
   vm.backend = backend->id();
   vm.name = name;
   vm.owner_session = ctx.session;
@@ -569,6 +606,9 @@ Json cmd_vm_create(Context& ctx, const Args& args) {
   config["iso"] = spec.iso;
   config["net"] = spec.net;
   if (!spec.extra.empty()) config["extra"] = spec.extra;
+  if (spec.extra.contains("disk_path")) {
+    config["disk_path"] = spec.extra["disk_path"];
+  }
   vm.config = dump_json_text(config);
 
   std::vector<std::string> tags;
@@ -588,6 +628,11 @@ Json cmd_vm_create(Context& ctx, const Args& args) {
       ctx.store->vm_set_state(vm.id, vm.state, args.get("purpose"));
     }
   } catch (const Error& error) {
+    // A failed create must not leave an orphaned child disk behind.
+    if (use_preset) {
+      std::error_code ignored;
+      std::filesystem::remove_all(ctx.paths.images_dir / "vms" / vm.id, ignored);
+    }
     operation.failure(error, privileges);
     throw;
   }
@@ -844,6 +889,150 @@ Json cmd_preset_get(Context& ctx, const Args& args) {
   }
   Json out = preset_record_to_json(preset);
   out["vm_refs"] = ctx.store->vm_count_by_preset(id);
+  return out;
+}
+
+// `preset register` (seal a VM, or import a file) and `preset import` share this
+// path so the metadata rules and read-only handling never diverge.
+Json cmd_preset_register(Context& ctx, const Args& args, bool seal_from_vm) {
+  PresetInput input;
+  // Metadata is validated as a set by register_preset so a missing summary and a
+  // missing detail are reported together, not one per invocation.
+  input.id = args.get("id");
+  input.title = args.get("title");
+  input.summary = args.get("summary");
+  input.detail = args.get("detail");
+  input.os = args.get("os");
+  input.arch = args.get("arch");
+  input.format = args.get("format");
+  input.version = args.get("version");
+  for (const auto& tag : args.all("tag")) input.tags.push_back(tag);
+  for (const auto& compat : args.all("compat")) input.backend_compat.push_back(compat);
+
+  std::filesystem::path staging;
+  std::string source_vm_id;
+
+  if (seal_from_vm) {
+    source_vm_id = require_option(args, "from-vm");
+    VmRecord vm = load_vm(ctx, source_vm_id, "preset.register");
+
+    // Sealing stops the machine, so it needs the same human gate as any other
+    // disruptive operation.
+    if (!args.flag("yes")) {
+      if (!stdin_is_console()) {
+        fail(ErrorCode::InvalidArgument,
+             "Sealing a VM into a preset stops it: re-run with --yes",
+             {{"hint", "vmbridge preset register --from-vm " + source_vm_id +
+                           " --id <ns:name> --title <t> --summary <s> --detail <d> --yes"}});
+      }
+      if (!confirm_on_console("Stop VM '" + vm.name + "' and seal it into preset '" +
+                              input.id + "'?")) {
+        fail(ErrorCode::ElevationDenied, "Sealing cancelled by the user",
+             {{"vm_id", source_vm_id}});
+      }
+    }
+
+    Backend* backend = ctx.registry->find(vm.backend);
+    if (backend == nullptr || !backend->implemented() || !backend->supports_preset_export()) {
+      fail(ErrorCode::BackendUnsupported,
+           "Backend '" + vm.backend + "' cannot export a disk image into a preset yet "
+           "(planned milestone M7)",
+           {{"backend", vm.backend}, {"vm_id", vm.id}});
+    }
+    gate_privilege(ctx, backend, "snapshot");
+
+    if (vm.state == "running" || vm.state == "paused") {
+      try {
+        backend->power(ctx.env(), vm.backend_ref, "shutdown");
+        ctx.store->vm_set_state(vm.id, "off", args.get("purpose"));
+      } catch (const Error&) {
+        // Export still decides: a backend may export a stopped image regardless.
+      }
+    }
+
+    staging = ctx.paths.images_dir / "presets" / ".staging" /
+              (text::new_id(8) + ".export");
+    std::error_code ec;
+    std::filesystem::create_directories(staging.parent_path(), ec);
+    backend->export_disk(ctx.env(), vm.backend_ref, path_to_utf8(staging));
+    input.source_path = path_to_utf8(staging);
+  } else {
+    input.source_path = args.get("file");
+  }
+
+  PresetRecord record;
+  try {
+    record = register_preset(*ctx.store, ctx.paths, input);
+  } catch (const Error&) {
+    if (!staging.empty()) {
+      std::error_code ignored;
+      std::filesystem::remove(staging, ignored);
+    }
+    throw;
+  }
+  if (!staging.empty()) {
+    std::error_code ignored;
+    std::filesystem::remove(staging, ignored);
+  }
+
+  Json audited = Json::object();
+  audited["preset_id"] = record.id;
+  audited["source_vm"] = source_vm_id;
+  audited["size_bytes"] = record.size_bytes;
+  audited["sha256"] = record.sha256;
+  ctx.store->audit_add(ctx.session, source_vm_id, "preset.register", args.get("purpose"),
+                       audited, Json{{"read_only", true}}, Json{{"required", "none"}});
+
+  Json out = preset_record_to_json(record);
+  out["vm_refs"] = ctx.store->vm_count_by_preset(record.id);
+  out["imported"] = true;
+  return out;
+}
+
+Json cmd_preset_remove(Context& ctx, const Args& args) {
+  const std::string id = require_option(args, "id");
+  PresetRecord preset;
+  if (!ctx.store->preset_get(id, &preset)) {
+    fail(ErrorCode::NotFound, "Preset not found: " + id, {{"preset_id", id}});
+  }
+
+  if (!args.flag("yes") && !args.flag("confirm")) {
+    fail(ErrorCode::InvalidArgument,
+         "Removing a preset deletes its image: re-run with --yes",
+         {{"preset_id", id},
+          {"hint", "vmbridge preset remove --id " + id + " --yes"}});
+  }
+
+  // Reference protection: a preset with live children must not disappear under
+  // them (PLAN §5.6).
+  const std::int64_t refs = ctx.store->vm_count_by_preset(id);
+  if (refs > 0) {
+    VmQuery query;
+    query.all_owners = true;
+    query.preset_id = id;
+    Json referencing = Json::array();
+    for (const auto& vm : ctx.store->vm_list(query)) {
+      referencing.push_back(Json{{"id", vm.id}, {"name", vm.name},
+                                 {"state", vm.state}, {"owner_session", vm.owner_session}});
+    }
+    fail(ErrorCode::PresetInUse,
+         "Preset " + id + " is still referenced by " + std::to_string(refs) + " VM(s)",
+         {{"preset_id", id}, {"vms", referencing}});
+  }
+
+  const std::string file_path = preset.file_path;
+  remove_preset(*ctx.store, ctx.paths, id);
+
+  Json audited = Json::object();
+  audited["preset_id"] = id;
+  audited["file"] = file_path;
+  ctx.store->audit_add(ctx.session, "", "preset.remove", args.get("purpose"), audited,
+                       Json{{"removed", true}}, Json{{"required", "none"}});
+
+  Json out = Json::object();
+  out["id"] = id;
+  out["removed"] = true;
+  out["file"] = file_path;
   return out;
 }
 
@@ -1404,8 +1593,12 @@ int run(const std::vector<std::string>& tokens) {
           data = cmd_preset_list(*ctx, effective);
         } else if (sub == "get") {
           data = cmd_preset_get(*ctx, effective);
-        } else if (sub == "register" || sub == "import" || sub == "remove") {
-          not_implemented("preset " + sub, "M2");
+        } else if (sub == "register") {
+          data = cmd_preset_register(*ctx, effective, effective.has("from-vm"));
+        } else if (sub == "import") {
+          data = cmd_preset_register(*ctx, effective, false);
+        } else if (sub == "remove") {
+          data = cmd_preset_remove(*ctx, effective);
         } else {
           fail(ErrorCode::InvalidArgument, "Unknown preset subcommand: " + sub,
                {{"verb", sub}});

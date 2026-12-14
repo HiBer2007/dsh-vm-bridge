@@ -25,6 +25,7 @@ enum class ErrorCode {
   BackendError,
   PresetRequiredFields,
   PresetInUse,
+  PresetIntegrityFailed,
   SandboxExpired,
   SandboxOnly,
   ReadOnlyViolation,

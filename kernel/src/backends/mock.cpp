@@ -14,6 +14,7 @@
 #include "core/paths.hpp"
 #include "core/store.hpp"
 #include "util/error.hpp"
+#include "util/hash.hpp"
 #include "util/text.hpp"
 
 namespace vmb {
@@ -121,6 +122,57 @@ class MockBackend final : public Backend {
     for (const auto& [key, value] : changes.items()) document[key] = value;
     document["updated_at"] = text::now_iso8601();
     write(env, ref, document);
+  }
+
+  // -- preset disks ------------------------------------------------------
+  // The mock backend models a disk as a JSON descriptor so the preset and
+  // seeding pipeline can be exercised without a hypervisor.
+  bool supports_preset_export() const override { return true; }
+
+  void export_disk(const BackendEnv& env, const std::string& ref,
+                   const std::string& target_path_utf8) override {
+    const Json document = load(env, ref);
+    Json image = Json::object();
+    image["kind"] = "mock-disk-image";
+    image["source_ref"] = ref;
+    image["vm_name"] = document.value("name", std::string());
+    image["imported_at"] = text::now_iso8601();
+
+    const auto target = path_from_utf8(target_path_utf8);
+    std::error_code ec;
+    std::filesystem::create_directories(target.parent_path(), ec);
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      fail(ErrorCode::BackendError, "Cannot write the mock disk export",
+           {{"path", target_path_utf8}});
+    }
+    out << image.dump(2);
+  }
+
+  std::string create_child_disk(const BackendEnv& env,
+                                const std::string& parent_path_utf8,
+                                const std::string& child_path_utf8) override {
+    (void)env;
+    if (!std::filesystem::exists(path_from_utf8(parent_path_utf8))) {
+      fail(ErrorCode::PresetIntegrityFailed, "Parent disk for the mock clone is missing",
+           {{"parent", parent_path_utf8}});
+    }
+    Json child = Json::object();
+    child["kind"] = "mock-differencing-disk";
+    child["parent"] = parent_path_utf8;
+    child["parent_sha256"] = hash::sha256_file(path_from_utf8(parent_path_utf8));
+    child["created_at"] = text::now_iso8601();
+
+    const auto target = path_from_utf8(child_path_utf8);
+    std::error_code ec;
+    std::filesystem::create_directories(target.parent_path(), ec);
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      fail(ErrorCode::BackendError, "Cannot write the mock differencing disk",
+           {{"path", child_path_utf8}});
+    }
+    out << child.dump(2);
+    return child_path_utf8;
   }
 
  private:

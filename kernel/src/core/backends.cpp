@@ -29,8 +29,7 @@ const char* input_level_name(InputLevel level) noexcept {
   return "none";
 }
 
-Json capabilities_to_json(const Capabilities& capabilities) {
-  Json out = Json::object();
+Json capabilities_to_json(const Capabilities& capabilities) {  Json out = Json::object();
   out["create"] = capabilities.create;
   out["configure"] = capabilities.configure;
   out["snapshot"] = capabilities.snapshot;
@@ -43,8 +42,30 @@ Json capabilities_to_json(const Capabilities& capabilities) {
   return out;
 }
 
-Json Backend::describe(const BackendEnv& env) const {
-  Json out = Json::object();
+void Backend::export_disk(const BackendEnv& env, const std::string& ref,
+                          const std::string& target_path_utf8) {
+  (void)env;
+  (void)ref;
+  (void)target_path_utf8;
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + id() + "' cannot export a disk image into a preset yet "
+       "(planned milestone M7)",
+       {{"backend", id()}, {"milestone", "M7"}});
+}
+
+std::string Backend::create_child_disk(const BackendEnv& env,
+                                       const std::string& parent_path_utf8,
+                                       const std::string& child_path_utf8) {
+  (void)env;
+  (void)parent_path_utf8;
+  (void)child_path_utf8;
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + id() + "' cannot create differencing disks from presets yet "
+       "(planned milestone M7)",
+       {{"backend", id()}, {"milestone", "M7"}, {"code", "BACKEND_UNSUPPORTED"}});
+}
+
+Json Backend::describe(const BackendEnv& env) const {  Json out = Json::object();
   out["id"] = id();
   out["display_name"] = I18n::instance().t(std::string("backend.") + id(), id());
   out["implemented"] = implemented();

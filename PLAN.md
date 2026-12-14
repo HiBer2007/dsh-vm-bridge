@@ -452,7 +452,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 |---|---|---|
 | M0 | ✅ 2026-12-14 | 38 项 doctest 全绿 + 31 项 CLI 契约检查全绿（`ctest --test-dir kernel/build`，2/2 passed）；`version`/`backend list`/`privilege status` JSON 正确；mock `create→list→get→start→configure→delete` 往返；`PERMISSION_INSUFFICIENT` 全链路实测；非 ASCII 参数（中文 purpose）宽字符命令行往返实测 |
 | M1 | ✅ 2026-12-14 | 47 项 doctest 全绿 + 49 项 CLI 契约检查全绿（ctest 2/2）；跨会话授权 grant/revoke/过期/仅属主可授；沙箱 janitor（dry-run/幂等/跨属主/惰性清扫/过期授权清理）；**真实 UAC 自提权往返**：模拟非管理员 → `PERMISSION_INSUFFICIENT` + `op_ref` → `privilege elevate --mode uac-self` → 提升后的子进程在仍要求 admin 的 mock 上成功建机（证明子进程真有管理员令牌），op_ref 一次性 |
-| M2–M8 | 未开始 | — |
+| M2 | ✅ 2026-12-14 | 62 项 doctest 全绿 + 60 项 CLI 契约检查全绿（ctest 2/2）；登记元数据聚合校验（PRESET_REQUIRED_FIELDS 列出全部缺失项）、8 维筛选、SHA-256 校验、只读属性 + DENY ACE、差分盘子盘、被引用时拒删、封盘需 --yes、**篡改镜像被拒**（即使解除保护也因摘要不符返回 PRESET_INTEGRITY_FAILED） |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
 

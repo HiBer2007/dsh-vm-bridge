@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/privilege.hpp"
+#include "util/error.hpp"
 #include "util/json.hpp"
 
 namespace vmb {
@@ -100,6 +101,18 @@ class Backend {
   virtual VmRuntimeState state(const BackendEnv& env, const std::string& ref) = 0;
   virtual void configure(const BackendEnv& env, const std::string& ref,
                          const Json& changes) = 0;
+
+  // -- preset disks (M2) ---------------------------------------------------
+  // Sealing a VM into a preset needs a real disk export; differencing clones
+  // are how every preset is turned into a writable VM.
+  virtual bool supports_preset_export() const { return false; }
+
+  virtual void export_disk(const BackendEnv& env, const std::string& ref,
+                           const std::string& target_path_utf8);
+
+  virtual std::string create_child_disk(const BackendEnv& env,
+                                        const std::string& parent_path_utf8,
+                                        const std::string& child_path_utf8);
 
   // Shared JSON description used by `backend list/status`.
   Json describe(const BackendEnv& env) const;
