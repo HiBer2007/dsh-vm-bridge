@@ -1,0 +1,16 @@
+# dsh-vm-bridge: one Host row. The kernel (`vmbridge.exe`) owns all VM work; this
+# row exposes it as session-scoped tools, a projection and browser routes.
+#
+# Optional tuning (each key falls back to the code default):
+#   kernelPath: C:\path\to\vmbridge.exe
+#       Default: <package>/bin/vmbridge.exe, then ../kernel/build/vmbridge.exe.
+#   configDir: C:\path\to\state
+#       Default: the kernel's own default (%LOCALAPPDATA%\vmbridge).
+#   janitorIntervalMs: 300000
+#       How often expired sandboxes are swept; 0 disables the timer.
+#   httpRoutes: true
+#       Serve /vm-bridge/* for the management UI (authenticated browser only).
+- insert:
+    - id: vm-bridge
+      name: '@local/dsh-vm-bridge'
+      config: {}

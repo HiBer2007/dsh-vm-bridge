@@ -1,0 +1,940 @@
+// @local/dsh-vm-bridge — Host half.
+//
+// The kernel (`vmbridge.exe`) owns every VM operation: sessions, grants, preset
+// disks, screen capture, input injection and the privilege gate. This row only
+// exposes it to the harness:
+//
+//   * 20 `vm_*` tools, each carrying a mandatory `purpose`;
+//   * a `vmBridge` session projection folding tool activity for the UI;
+//   * authenticated `/vm-bridge/*` routes for the management pages;
+//   * the `delegate` elevation route, replayed through `ctx.shell` so the
+//     execution-privilege selector can run the kernel elevated.
+//
+// Nothing here re-implements VM logic: every action becomes a kernel command, so
+// the CLI, MCP and plugin channels cannot drift apart.
+
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const inject = ['tools', 'commands', 'sessionProjections', 'timer']
+
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
+const PROJECTION_KEY = 'vmBridge'
+const PROJECTION_VERSION = 1
+const DEFAULT_TIMEOUT_MS = 120_000
+const JANITOR_DEFAULT_MS = 5 * 60 * 1000
+const PURPOSE_MAX = 120
+const ACTIVITY_LIMIT = 20
+
+// ---------------------------------------------------------------------------
+// Kernel invocation
+// ---------------------------------------------------------------------------
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Thrown for any kernel failure; the message is a JSON payload the model can read. */
+class KernelError extends Error {
+  constructor(payload) {
+    super(JSON.stringify({ ok: false, error: payload }))
+    this.name = 'KernelError'
+    this.code = payload.code
+    this.payload = payload
+  }
+}
+
+function resolveKernelPath(config) {
+  const candidates = []
+  if (typeof config.kernelPath === 'string' && config.kernelPath.trim() !== '') {
+    candidates.push(config.kernelPath.trim())
+  }
+  candidates.push(path.join(PLUGIN_DIR, 'bin', 'vmbridge.exe'))
+  candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build', 'vmbridge.exe'))
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch {
+      // keep looking
+    }
+  }
+  return undefined
+}
+
+function parseEnvelope(text) {
+  const lines = String(text ?? '').split(/\r?\n/).filter(line => line.trim() !== '')
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (isRecord(parsed) && typeof parsed.ok === 'boolean') return parsed
+    } catch {
+      // not the envelope; keep scanning upwards
+    }
+  }
+  return undefined
+}
+
+/**
+ * Runs one kernel command and resolves with the envelope, or a synthetic failure
+ * envelope when the process could not run at all.
+ */
+function spawnKernel(kernelPath, tokens, options) {
+  const args = [...tokens, '--json']
+  if (options.session !== undefined && options.session !== '') {
+    args.push('--session', options.session)
+  }
+  if (options.configDir !== undefined && options.configDir !== '') {
+    args.push('--config-dir', options.configDir)
+  }
+
+  return new Promise(resolve => {
+    let settled = false
+    const finish = value => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+
+    let child
+    try {
+      child = spawn(kernelPath, args, {
+        windowsHide: true,
+        env: { ...process.env, VMBRIDGE_DSH: '1', VMBRIDGE_SESSION: options.session ?? '' },
+      })
+    } catch (error) {
+      finish({ ok: false, error: { code: 'KERNEL_UNAVAILABLE', message: String(error) } })
+      return
+    }
+
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => {
+      stdout += chunk
+    })
+    child.stderr?.on('data', chunk => {
+      stderr += chunk
+    })
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // already gone
+      }
+      finish({
+        ok: false,
+        error: {
+          code: 'KERNEL_TIMEOUT',
+          message: `vmbridge did not finish within ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS} ms`,
+          command: tokens.join(' '),
+        },
+      })
+    }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+
+    child.on('error', error => {
+      clearTimeout(timer)
+      finish({ ok: false, error: { code: 'KERNEL_UNAVAILABLE', message: String(error) } })
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      const parsed = parseEnvelope(stdout)
+      if (parsed !== undefined) {
+        finish(parsed)
+        return
+      }
+      finish({
+        ok: false,
+        error: {
+          code: 'KERNEL_ERROR',
+          message: stderr.trim() || `vmbridge exited with code ${code} and printed no envelope`,
+          command: tokens.join(' '),
+          exit_code: code,
+        },
+      })
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Arguments → CLI flags (identical vocabulary to the kernel's MCP server)
+// ---------------------------------------------------------------------------
+
+const FLAG_ALIASES = new Map([
+  ['tags', 'tag'],
+  ['vm_id', 'vm'],
+  ['confirm', 'yes'],
+  ['from_vm', 'from-vm'],
+  ['expire_at', 'expire-at'],
+  ['op_ref', 'op-ref'],
+  ['min_size', 'min-size'],
+  ['max_size', 'max-size'],
+  ['out_dir', 'out-dir'],
+  ['interval_ms', 'interval-ms'],
+  ['double_click', 'double'],
+])
+
+function flagName(key) {
+  const alias = FLAG_ALIASES.get(key)
+  if (alias !== undefined) return alias
+  return key.replaceAll('_', '-')
+}
+
+function paramsToArgv(params) {
+  const tokens = []
+  if (!isRecord(params)) return tokens
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null || value === undefined) continue
+    const flag = `--${flagName(key)}`
+    if (typeof value === 'boolean') {
+      if (value) tokens.push(flag)
+      continue
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === null || item === undefined) continue
+        tokens.push(flag, typeof item === 'string' ? item : JSON.stringify(item))
+      }
+      continue
+    }
+    tokens.push(flag, typeof value === 'string' ? value : JSON.stringify(value))
+  }
+  return tokens
+}
+
+function requirePurpose(params) {
+  if (!isRecord(params)) throw new Error('vm-bridge: tool arguments must be an object')
+  const purpose = params.purpose
+  if (typeof purpose !== 'string' || purpose.trim() === '') {
+    throw new Error(
+      'vm-bridge: every tool call must include `purpose` — one line explaining what this '
+        + 'operation is for (max 120 characters).',
+    )
+  }
+  if (purpose.length > PURPOSE_MAX) {
+    throw new Error(`vm-bridge: \`purpose\` must be at most ${PURPOSE_MAX} characters`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tool catalog
+// ---------------------------------------------------------------------------
+
+const PURPOSE_PROPERTY = {
+  type: 'string',
+  minLength: 1,
+  maxLength: PURPOSE_MAX,
+  description:
+    'Short human summary of why this operation is happening. Shown in the tool call UI and '
+    + 'written to the audit trail.',
+}
+
+function schema(properties, required) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: { ...properties, purpose: PURPOSE_PROPERTY },
+    required: ['purpose', ...required],
+  }
+}
+
+// Every tool returns the kernel's data payload. The value is already bounded by
+// the kernel, so the renderer only guards against a runaway dump.
+const RESULT_RENDER_LIMIT = 4000
+
+function renderValue(value) {
+  let text
+  try {
+    text = typeof value === 'string' ? value : JSON.stringify(value)
+  } catch {
+    text = String(value)
+  }
+  if (typeof text !== 'string') text = String(text)
+  return [
+    {
+      type: 'text',
+      text: text.length > RESULT_RENDER_LIMIT ? `${text.slice(0, RESULT_RENDER_LIMIT)}…(truncated)` : text,
+    },
+  ]
+}
+
+const OUTPUT = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args, value) => renderValue(value),
+}
+
+function tool(name, command, description, properties, required) {
+  return {
+    name,
+    command,
+    description,
+    parameters: schema(properties, required ?? []),
+    output: OUTPUT,
+  }
+}
+
+const VM_ID = { type: 'string', description: 'VM identifier returned by vm_create or vm_list.' }
+
+const TOOLS = [
+  tool(
+    'vm_create',
+    ['vm', 'create'],
+    'Create a virtual machine. Sandboxes are disposable and must carry an expiry; persistent '
+      + 'VMs stay until deleted. A preset image is consumed through a writable child disk.',
+    {
+      name: { type: 'string', maxLength: 64 },
+      preset: { type: 'string', description: 'Preset id as `namespace:name`.' },
+      disposition: {
+        type: 'string',
+        enum: ['sandbox', 'persistent'],
+        description: 'sandbox = discarded at expire_at (default persistent).',
+      },
+      expire_at: {
+        type: 'string',
+        description: 'Required for sandbox VMs: ISO-8601 UTC or a relative duration such as +2h.',
+      },
+      cpu: { type: 'integer', minimum: 1 },
+      mem: { type: 'integer', minimum: 128, description: 'Memory in MiB.' },
+      disk: { type: 'integer', minimum: 1, description: 'Disk size in GiB.' },
+      iso: { type: 'string' },
+      net: { type: 'string', enum: ['nat', 'none'] },
+      tags: { type: 'array', items: { type: 'string' } },
+      backend: { type: 'string', description: 'Override the active backend for this VM.' },
+      start: { type: 'boolean', description: 'Start the VM right after creating it.' },
+    },
+    ['name', 'disposition'],
+  ),
+  tool(
+    'vm_list',
+    ['vm', 'list'],
+    'List the virtual machines visible to this session. Other sessions\' VMs stay hidden unless '
+      + 'their owner granted access.',
+    {
+      owner: { type: 'string', description: '`mine` (default), `all`, or a session id.' },
+      state: { type: 'string' },
+      disposition: { type: 'string', enum: ['sandbox', 'persistent'] },
+      tag: { type: 'string' },
+      text: { type: 'string', description: 'Case-insensitive match on name, tags and config.' },
+      preset: { type: 'string' },
+      limit: { type: 'integer', minimum: 1 },
+      order: {
+        type: 'string',
+        enum: ['created_desc', 'created_asc', 'name', 'updated_desc'],
+      },
+    },
+  ),
+  tool(
+    'vm_get',
+    ['vm', 'get'],
+    'Fetch one VM with its live state, sandbox countdown, capabilities and recent audit entries.',
+    { id: VM_ID },
+    ['id'],
+  ),
+  tool('vm_start', ['vm', 'start'], 'Start a stopped VM. Refused for an expired sandbox.',
+    { id: VM_ID }, ['id']),
+  tool('vm_stop', ['vm', 'stop'], 'Stop a VM immediately (power off).',
+    { id: VM_ID, force: { type: 'boolean' } }, ['id']),
+  tool('vm_shutdown', ['vm', 'shutdown'], 'Ask the guest to shut down gracefully.',
+    { id: VM_ID }, ['id']),
+  tool('vm_delete', ['vm', 'delete'],
+    'Delete a VM and its child disk. Sandboxes are deleted without waiting for expiry.',
+    { id: VM_ID, purge: { type: 'boolean', description: 'Also remove the disks.' } }, ['id']),
+  tool('vm_configure', ['vm', 'configure'],
+    'Change CPU, memory, disk size, name or tags of a stopped VM.',
+    {
+      id: VM_ID,
+      cpu: { type: 'integer', minimum: 1 },
+      mem: { type: 'integer', minimum: 128 },
+      disk: { type: 'integer', minimum: 1 },
+      name: { type: 'string', maxLength: 64 },
+      tags: { type: 'array', items: { type: 'string' } },
+    },
+    ['id']),
+  tool('vm_screen_capture', ['screen', 'capture'],
+    'Capture the VM framebuffer as a PNG and return its path and dimensions.',
+    {
+      id: VM_ID,
+      out: { type: 'string', description: 'Output path; defaults under the image store.' },
+    },
+    ['id']),
+  tool('vm_input_send', ['input', 'send'],
+    'Inject pointer, click, wheel, text, key or key-combo input into the VM.',
+    {
+      id: VM_ID,
+      move: { type: 'string', description: 'Absolute position as `x,y`.' },
+      click: { type: 'string', enum: ['left', 'middle', 'right'] },
+      double_click: { type: 'boolean', description: 'Send a double click.' },
+      wheel: { type: 'string', description: 'Scroll steps as `dx,dy`; negative scrolls down.' },
+      text: { type: 'string', description: 'ASCII text to type.' },
+      key: { type: 'string', description: 'Key name such as enter, esc, tab, left, f5.' },
+      combo: { type: 'string', description: 'Chord such as ctrl+alt+del.' },
+    },
+    ['id']),
+  tool('vm_connect_info', ['connect', 'info'],
+    'Describe how a human would attach to this VM\'s console (RDP, VNC or noVNC).',
+    { id: VM_ID }, ['id']),
+  tool('vm_preset_query', ['preset', 'list'],
+    'Query read-only preset disks by namespace, name, tag, OS, architecture, backend '
+      + 'compatibility, size range or free text.',
+    {
+      ns: { type: 'string', description: 'Namespace filter.' },
+      name: { type: 'string', description: 'Name substring.' },
+      tag: { type: 'string' },
+      os: { type: 'string' },
+      arch: { type: 'string' },
+      backend: { type: 'string', description: 'Only presets compatible with this backend.' },
+      min_size: { type: 'integer', minimum: 0 },
+      max_size: { type: 'integer', minimum: 0 },
+      text: { type: 'string', description: 'Search title, summary, detail and tags.' },
+      sort: {
+        type: 'string',
+        enum: ['created_desc', 'created_asc', 'name', 'size_asc', 'size_desc'],
+      },
+      limit: { type: 'integer', minimum: 1 },
+    },
+  ),
+  tool('vm_preset_get', ['preset', 'get'],
+    'Fetch one preset\'s full metadata and its reference count.',
+    { id: { type: 'string', description: 'Preset id as `namespace:name`.' } }, ['id']),
+  tool('vm_preset_register', ['preset', 'register'],
+    'Register a read-only preset disk: import an image file, or seal an existing VM into one. '
+      + 'Requires title, summary and detail so the preset is discoverable.',
+    {
+      id: { type: 'string', description: '`namespace:name`, segments [A-Za-z0-9._-].' },
+      title: { type: 'string', maxLength: 120 },
+      summary: { type: 'string', maxLength: 200, description: 'One line shown in lists.' },
+      detail: {
+        type: 'string',
+        description: 'What the image contains, how to log in, what it is for.',
+      },
+      file: { type: 'string', description: 'Image file to import.' },
+      from_vm: { type: 'string', description: 'Seal this VM instead of importing a file.' },
+      confirm: {
+        type: 'boolean',
+        description: 'Required with from_vm: sealing stops the VM.',
+      },
+      os: { type: 'string' },
+      arch: { type: 'string' },
+      format: { type: 'string' },
+      version: { type: 'string' },
+      tags: { type: 'array', items: { type: 'string' } },
+      compat: { type: 'array', items: { type: 'string' }, description: 'Compatible backends.' },
+    },
+    ['id', 'title', 'summary', 'detail']),
+  tool('vm_preset_remove', ['preset', 'remove'],
+    'Delete a preset and its image. Refused while a VM still references it.',
+    { id: { type: 'string' }, confirm: { type: 'boolean', description: 'Acknowledge the deletion.' } },
+    ['id', 'confirm']),
+  tool('vm_backend_status', ['backend', 'status'],
+    'Report the active backend, its availability, capability matrix and required privileges.',
+    { backend: { type: 'string', description: 'Inspect this backend instead.' } }),
+  // Cross-session access is granted by the owning session's user, never by the
+  // caller, so this tool reports the command the user has to confirm instead of
+  // touching the store.
+  tool('vm_auth_request', null,
+    'Ask the owning session\'s user to let this session use one of their VMs. The kernel '
+      + 'never grants access on its own: it returns the command the user must confirm.',
+    {
+      to: { type: 'string', description: 'Session that should receive access.' },
+      vm: { type: 'string', description: 'One VM id.' },
+      all: { type: 'boolean', description: 'Ask for every VM of the owning session.' },
+      until: { type: 'string', description: 'ISO-8601 UTC instant or +2h.' },
+    },
+    ['to']),
+  tool('vm_audit_list', ['audit', 'list'],
+    'Read the operation audit trail, including each call\'s purpose and privilege path.',
+    {
+      session: { type: 'string' },
+      vm_id: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+    }),
+  tool('vm_privilege_status', ['privilege', 'status'],
+    'Report the current token level and, per backend, whether the required privilege is '
+      + 'satisfied plus the elevation routes available.',
+    {}),
+  tool('vm_privilege_elevate', ['privilege', 'elevate'],
+    'Re-run a refused operation (identified by the one-shot op_ref from a '
+      + 'PERMISSION_INSUFFICIENT error) under an elevated token. `delegate` routes the replay '
+      + 'through the harness shell, which the execution-privilege selector can elevate.',
+    {
+      mode: { type: 'string', enum: ['uac-self', 'delegate'] },
+      op_ref: { type: 'string', description: 'One-shot reference from the error.' },
+    },
+    ['mode', 'op_ref']),
+]
+
+const TOOL_BY_NAME = new Map(TOOLS.map(entry => [entry.name, entry]))
+
+// ---------------------------------------------------------------------------
+// Projection: recent VM activity of this session (what the UI badges read)
+// ---------------------------------------------------------------------------
+
+function isActivityRecord(value) {
+  return (
+    isRecord(value)
+    && typeof value.callId === 'string'
+    && typeof value.tool === 'string'
+    && (value.status === 'running' || value.status === 'ok' || value.status === 'failed')
+  )
+}
+
+const stateSchema = {
+  parse(value) {
+    if (!isRecord(value) || !Array.isArray(value.activity)) {
+      throw new Error('vmBridge state must be { activity: Activity[] }')
+    }
+    if (!value.activity.every(isActivityRecord)) {
+      throw new Error('vmBridge activity entries need callId, tool and status')
+    }
+    return value
+  },
+}
+
+function applyEvent(state, event) {
+  if (!isRecord(event) || !isRecord(event.data)) return state
+  const data = event.data
+
+  if (event.type === 'tool/call') {
+    const name = data.name
+    if (typeof name !== 'string' || !name.startsWith('vm_')) return state
+    const callId = data.callId
+    if (typeof callId !== 'string' || callId === '') return state
+    let args = {}
+    try {
+      args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : {}
+    } catch {
+      args = {}
+    }
+    const purpose = typeof args?.purpose === 'string' ? args.purpose.slice(0, PURPOSE_MAX) : ''
+    const entry = {
+      callId,
+      tool: name,
+      purpose,
+      status: 'running',
+      at: typeof event.time === 'number' ? event.time : Date.now(),
+    }
+    const activity = [entry, ...state.activity.filter(item => item.callId !== callId)]
+    return { activity: activity.slice(0, ACTIVITY_LIMIT) }
+  }
+
+  if (event.type === 'tool/result') {
+    const message = isRecord(data.message) ? data.message : undefined
+    const callId = message?.toolCallId
+    if (typeof callId !== 'string') return state
+    const index = state.activity.findIndex(item => item.callId === callId)
+    if (index < 0) return state
+    const entry = state.activity[index]
+    if (entry.status !== 'running') return state
+    const failed = message?.isError === true || data.isError === true
+    const updated = { ...entry, status: failed ? 'failed' : 'ok' }
+    const activity = [...state.activity]
+    activity[index] = updated
+    return { activity }
+  }
+
+  if (event.type === 'turn/end') {
+    // A cancelled call can settle without its own result; do not leave it running.
+    if (!state.activity.some(item => item.status === 'running')) return state
+    return { activity: state.activity.map(item => (item.status === 'running' ? { ...item, status: 'failed' } : item)) }
+  }
+
+  return state
+}
+
+// ---------------------------------------------------------------------------
+// Host entry
+// ---------------------------------------------------------------------------
+
+export function apply(ctx, config = {}) {
+  const kernelPath = resolveKernelPath(config)
+  const configDir = typeof config.configDir === 'string' ? config.configDir.trim() : ''
+  const httpRoutes = config.httpRoutes !== false
+  const janitorIntervalMs =
+    typeof config.janitorIntervalMs === 'number' ? config.janitorIntervalMs : JANITOR_DEFAULT_MS
+
+  const baseOptions = { configDir, timeoutMs: DEFAULT_TIMEOUT_MS }
+
+  function kernelFor(session, tokens, options = {}) {
+    if (kernelPath === undefined) {
+      throw new KernelError({
+        code: 'KERNEL_UNAVAILABLE',
+        message:
+          'vmbridge.exe was not found. Build kernel/ or set `kernelPath` in the vm-bridge row '
+          + 'config.',
+      })
+    }
+    return spawnKernel(kernelPath, tokens, { ...baseOptions, ...options, session })
+  }
+
+  async function call(session, tokens, options) {
+    const envelope = await kernelFor(session, tokens, options)
+    if (envelope.ok !== true) throw new KernelError(envelope.error ?? { code: 'KERNEL_ERROR' })
+    return envelope.data
+  }
+
+  function sessionOf(exec) {
+    const session = exec?.agent?.session?.id
+    if (typeof session !== 'string' || session === '') {
+      throw new Error('vm-bridge: this tool needs the calling agent\'s own session')
+    }
+    return session
+  }
+
+  // ---- tools ------------------------------------------------------------
+  const CUSTOM_EXECUTORS = {
+    vm_privilege_elevate: async (args, exec) => {
+      requirePurpose(args)
+      const session = sessionOf(exec)
+      return elevate(args, session)
+    },
+    vm_auth_request: async (args, exec) => {
+      requirePurpose(args)
+      sessionOf(exec)
+      const to = typeof args.to === 'string' ? args.to.trim() : ''
+      const vm = typeof args.vm === 'string' ? args.vm.trim() : ''
+      if (to === '') throw new Error('vm-bridge: `to` is required (the session to grant)')
+      if (vm === '' && args.all !== true) {
+        throw new Error('vm-bridge: pass `vm` for one machine or `all: true` for every VM')
+      }
+      const scope = vm === '' ? '--all' : `--vm ${vm}`
+      const until = typeof args.until === 'string' && args.until !== '' ? ` --until ${args.until}` : ''
+      return {
+        status: 'requires_user_action',
+        grantee_session: to,
+        vm: vm === '' ? null : vm,
+        scope: vm === '' ? 'all' : 'vm',
+        command: `vmbridge auth grant --to ${to} ${scope}${until} --yes`,
+        note:
+          'Run that command in the owning session (or approve the confirmation card in the '
+          + 'VM panel). A session cannot widen its own visibility.',
+      }
+    },
+  }
+
+  for (const entry of TOOLS) {
+    const execute =
+      CUSTOM_EXECUTORS[entry.name] ??
+      (async (args, exec) => {
+        requirePurpose(args)
+        const session = sessionOf(exec)
+        const tokens = [...entry.command, ...paramsToArgv(args)]
+        return call(session, tokens)
+      })
+
+    ctx.effect(
+      () =>
+        ctx.tools.register({
+          name: entry.name,
+          description: entry.description,
+          parameters: entry.parameters,
+          output: entry.output,
+          execute,
+        }),
+      `vm-bridge: ${entry.name} tool`,
+    )
+  }
+
+  // ---- delegate elevation ----------------------------------------------
+  function toShellCommand(tokens) {
+    return (
+      '& ' +
+      tokens
+        .map(token => `'${String(token).replaceAll("'", "''")}'`)
+        .join(' ')
+    )
+  }
+
+  async function runViaShell(commandLine) {
+    const shell = ctx.get('shell')
+    if (shell === undefined || shell === null) {
+      throw new KernelError({
+        code: 'DELEGATE_UNAVAILABLE',
+        message:
+          'No shell executor is mounted, so the delegate elevation route is unavailable. '
+          + 'Use mode `uac-self` instead.',
+      })
+    }
+    const execution = await shell.execute(shell.resolve({ command: commandLine }))
+    const result = await execution.result()
+    return {
+      code: result.exitCode,
+      stdout: result.stdout?.text ?? '',
+      stderr: result.stderr?.text ?? '',
+    }
+  }
+
+  async function elevate(args, session) {
+    const ref = typeof args.op_ref === 'string' ? args.op_ref : ''
+    if (ref === '') throw new Error('vm-bridge: `op_ref` is required')
+    const mode = args.mode === 'delegate' ? 'delegate' : 'uac-self'
+
+    if (mode === 'uac-self') {
+      return call(session, ['privilege', 'elevate', '--mode', 'uac-self', '--op-ref', ref])
+    }
+
+    // The disjunctive route: the kernel reports the exact command line it stored,
+    // this row replays it through the harness shell (elevated by the execution
+    // privilege selector), then consumes the reference.
+    const stored = await call(session, ['privilege', 'show', '--op-ref', ref])
+    const argv = Array.isArray(stored?.argv) ? stored.argv : []
+    if (argv.length === 0) {
+      throw new KernelError({
+        code: 'ELEVATION_FAILED',
+        message: 'the stored elevation request has no command line',
+        op_ref: ref,
+      })
+    }
+    if (kernelPath === undefined) {
+      throw new KernelError({ code: 'KERNEL_UNAVAILABLE', message: 'vmbridge.exe was not found' })
+    }
+
+    const tokens = [kernelPath, ...argv, '--json', '--session', stored.session ?? session]
+    if (configDir !== '') tokens.push('--config-dir', configDir)
+    const run = await runViaShell(toShellCommand(tokens))
+    const envelope = parseEnvelope(run.stdout)
+
+    await kernelFor(session, ['privilege', 'consume', '--op-ref', ref])
+
+    if (envelope === undefined) {
+      throw new KernelError({
+        code: 'ELEVATION_FAILED',
+        message: run.stderr.trim() || `the delegated run printed no envelope (exit ${run.code})`,
+        op_ref: ref,
+        mode,
+      })
+    }
+    if (envelope.ok !== true) {
+      throw new KernelError({ ...(envelope.error ?? { code: 'ELEVATION_FAILED' }), op_ref: ref })
+    }
+    return envelope.data
+  }
+
+  // ---- projection ------------------------------------------------------
+  ctx.effect(
+    () =>
+      ctx.sessionProjections.register({
+        key: PROJECTION_KEY,
+        stateVersion: PROJECTION_VERSION,
+        stateSchema,
+        init: () => ({ activity: [] }),
+        apply: applyEvent,
+        wire: { viewSchema: stateSchema, view: state => state },
+      }),
+    'vm-bridge: session projection',
+  )
+
+  // ---- commands --------------------------------------------------------
+  // Command names are bare (`vm`, not `/vm`): the loader validates them against
+  // /^[a-z][a-z0-9_-]*$/ and the UI adds the slash.
+  const commandText = {
+    vm: 'Open the "Virtual machines" panel (VM list, presets, backend settings).',
+    'vm-backend': 'Open the VM panel on its Backend settings tab.',
+    'vm-grant': 'Open the VM panel on its Grants tab.',
+  }
+  for (const [name, text] of Object.entries(commandText)) {
+    ctx.effect(
+      () =>
+        ctx.commands.register({
+          name,
+          definitionId: `@local/dsh-vm-bridge#${name}`,
+          description: text,
+          handler: () => ({ kind: 'success', text }),
+        }),
+      `vm-bridge: /${name} command`,
+    )
+  }
+
+  // ---- browser routes --------------------------------------------------
+  if (httpRoutes) {
+    ctx.inject(['webServer', 'connection'], scope => {
+      const rejectUnauthorized = (request, response) => {
+        const connection = ctx.get('connection')
+        const rejection = connection?.requestRejection?.(request)
+        if (rejection === undefined || rejection === null) return false
+        response.statusCode = rejection
+        response.setHeader('content-type', 'text/plain; charset=utf-8')
+        response.setHeader('cache-control', 'no-store')
+        response.end('vm-bridge: authenticated browser session required\n')
+        return true
+      }
+
+      const sendJson = (response, statusCode, body) => {
+        response.statusCode = statusCode
+        response.setHeader('content-type', 'application/json; charset=utf-8')
+        response.setHeader('cache-control', 'no-store')
+        response.end(JSON.stringify(body))
+      }
+
+      const queryOf = request => {
+        try {
+          return new URL(request.url ?? '/', 'http://127.0.0.1').searchParams
+        } catch {
+          return new URLSearchParams()
+        }
+      }
+
+      // GET /vm-bridge/state?session=<id>
+      // The browser is the user: it may see every VM, so the query runs with
+      // `--owner all` and reports each VM's owning session.
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'exact',
+            path: '/vm-bridge/state',
+            handler: async (request, response) => {
+              if (rejectUnauthorized(request, response)) return
+              const session = queryOf(request).get('session') ?? ''
+              try {
+                const status = await call(session, ['status'])
+                const vms = await call(session, ['vm', 'list', '--owner', 'all', '--limit', '200'])
+                const presets = await call(session, ['preset', 'list', '--limit', '200'])
+                sendJson(response, 200, {
+                  ok: true,
+                  data: {
+                    session,
+                    backend: status?.active_backend ?? null,
+                    sandbox_only: status?.sandbox_only === true,
+                    token: status?.token ?? null,
+                    vm_counts: status?.vm_counts ?? null,
+                    vms: vms?.vms ?? [],
+                    presets: presets?.presets ?? [],
+                  },
+                })
+              } catch (error) {
+                sendJson(response, 200, {
+                  ok: false,
+                  error: error?.payload ?? { code: 'KERNEL_ERROR', message: String(error) },
+                })
+              }
+            },
+          }),
+        'vm-bridge: state route',
+      )
+
+      // GET /vm-bridge/screenshot?vm=<id>&session=<owner>
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'exact',
+            path: '/vm-bridge/screenshot',
+            handler: async (request, response) => {
+              if (rejectUnauthorized(request, response)) return
+              const params = queryOf(request)
+              const vmId = params.get('vm') ?? ''
+              const owner = params.get('session') ?? ''
+              if (vmId === '') {
+                sendJson(response, 400, { ok: false, error: { code: 'INVALID_ARGUMENT' } })
+                return
+              }
+              try {
+                const capture = await call(
+                  owner,
+                  ['screen', 'capture', '--id', vmId, '--purpose', 'management UI preview'],
+                  { timeoutMs: 60_000 },
+                )
+                const file = capture?.path
+                if (typeof file !== 'string' || !fs.existsSync(file)) {
+                  throw new Error('capture produced no readable file')
+                }
+                const bytes = fs.readFileSync(file)
+                response.statusCode = 200
+                response.setHeader('content-type', 'image/png')
+                response.setHeader('cache-control', 'no-store')
+                response.end(bytes)
+              } catch (error) {
+                sendJson(response, 200, {
+                  ok: false,
+                  error: error?.payload ?? { code: 'CAPTURE_FAILED', message: String(error) },
+                })
+              }
+            },
+          }),
+        'vm-bridge: screenshot route',
+      )
+
+      // POST /vm-bridge/action  { session, action, id, purpose }
+      const ACTION_COMMANDS = {
+        start: ['vm', 'start'],
+        stop: ['vm', 'stop'],
+        shutdown: ['vm', 'shutdown'],
+        pause: ['vm', 'pause'],
+        resume: ['vm', 'resume'],
+        delete: ['vm', 'delete'],
+        renew: ['vm', 'configure'],
+      }
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'exact',
+            path: '/vm-bridge/action',
+            handler: async (request, response) => {
+              if (rejectUnauthorized(request, response)) return
+              if ((request.method ?? 'GET').toUpperCase() !== 'POST') {
+                sendJson(response, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED' } })
+                return
+              }
+              let body = ''
+              for await (const chunk of request) body += chunk
+              let payload
+              try {
+                payload = JSON.parse(body === '' ? '{}' : body)
+              } catch {
+                sendJson(response, 400, { ok: false, error: { code: 'INVALID_ARGUMENT' } })
+                return
+              }
+              const action = typeof payload.action === 'string' ? payload.action : ''
+              const command = ACTION_COMMANDS[action]
+              const vmId = typeof payload.id === 'string' ? payload.id : ''
+              const owner = typeof payload.session === 'string' ? payload.session : ''
+              if (command === undefined || vmId === '') {
+                sendJson(response, 400, {
+                  ok: false,
+                  error: { code: 'INVALID_ARGUMENT', message: 'action and id are required' },
+                })
+                return
+              }
+              const purpose = `management UI: ${action} ${vmId}`.slice(0, PURPOSE_MAX)
+              try {
+                const data = await call(owner, [...command, '--id', vmId, '--purpose', purpose])
+                sendJson(response, 200, { ok: true, data })
+              } catch (error) {
+                sendJson(response, 200, {
+                  ok: false,
+                  error: error?.payload ?? { code: 'KERNEL_ERROR', message: String(error) },
+                })
+              }
+            },
+          }),
+        'vm-bridge: action route',
+      )
+    })
+  }
+
+  // ---- sandbox janitor -------------------------------------------------
+  if (janitorIntervalMs > 0) {
+    ctx.effect(
+      () =>
+        ctx.timer.interval(() => {
+          // Expiry cleanup is a system duty; failures must never surface as a plugin error.
+          void kernelFor('', ['janitor']).catch(() => {})
+        }, janitorIntervalMs),
+      'vm-bridge: sandbox janitor',
+    )
+  }
+
+  ctx.effect(
+    () => () => {
+      // Nothing long-lived to dispose: every kernel call is a short child process.
+    },
+    'vm-bridge: dispose',
+  )
+}
+
+// Exported for the drift test: the harness tool table must match the kernel's
+// MCP catalog.
+export const __internals = { TOOLS, paramsToArgv, flagName, applyEvent, stateSchema }

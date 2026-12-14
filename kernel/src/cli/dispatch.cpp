@@ -1611,6 +1611,40 @@ Json cmd_privilege_elevate(Context& ctx, const Args& args) {
   return out;
 }
 
+// Reads a stored elevation request without running it. The DSH plugin uses this
+// for the `delegate` route: it replays the argv itself through the harness shell
+// executor, which is the channel the execution-privilege selector routes.
+Json cmd_privilege_show(Context& ctx, const Args& args) {
+  const std::string ref = require_option(args, "op-ref");
+  std::string session;
+  std::string op;
+  Json payload;
+  if (!ctx.store->privilege_request_get(ref, &session, &op, &payload)) {
+    fail(ErrorCode::NotFound, "Unknown or already consumed operation reference: " + ref,
+         {{"op_ref", ref}});
+  }
+  Json out = Json::object();
+  out["op_ref"] = ref;
+  out["op"] = op;
+  out["session"] = session;
+  out["argv"] = payload.value("argv", Json::array());
+  out["exe"] = payload.value("exe", std::string());
+  return out;
+}
+
+Json cmd_privilege_consume(Context& ctx, const Args& args) {
+  const std::string ref = require_option(args, "op-ref");
+  const bool removed = ctx.store->privilege_request_remove(ref);
+  if (!removed) {
+    fail(ErrorCode::NotFound, "Unknown or already consumed operation reference: " + ref,
+         {{"op_ref", ref}});
+  }
+  Json out = Json::object();
+  out["op_ref"] = ref;
+  out["consumed"] = true;
+  return out;
+}
+
 Json cmd_privilege_grant_group(Context& ctx, const Args& args) {
   const std::string group_name = args.get("group", "Hyper-V Administrators");
   const std::string user = ctx.token.user.empty() ? std::string(".") : ctx.token.user;
@@ -1823,6 +1857,8 @@ Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
     const std::string& sub = need_verb("privilege");
     if (sub == "status") return cmd_privilege_status(ctx);
     if (sub == "elevate") return cmd_privilege_elevate(ctx, args);
+    if (sub == "show") return cmd_privilege_show(ctx, args);
+    if (sub == "consume") return cmd_privilege_consume(ctx, args);
     if (sub == "grant-group") return cmd_privilege_grant_group(ctx, args);
     fail(ErrorCode::InvalidArgument, "Unknown privilege subcommand: " + sub, {{"verb", sub}});
   }

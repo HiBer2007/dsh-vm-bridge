@@ -1,0 +1,45 @@
+{
+  "name": "@local/dsh-vm-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unified virtual machine control for DeepSeek Harness: 20 session-scoped tools over the vmbridge kernel, plus a management UI.",
+  "license": "LGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/HiBer2007/dsh-vm-bridge.git"
+  },
+  "homepage": "https://github.com/HiBer2007/dsh-vm-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/HiBer2007/dsh-vm-bridge/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "virtual-machine",
+    "hyperv",
+    "qemu",
+    "proxmox",
+    "windows"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs/DETAIL.md",
+    "bin/vmbridge.exe",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "meta": {
+    "title": "虚拟机桥接",
+    "description": "通过 vmbridge 内核创建与操作虚拟机：20 个会话作用域工具，覆盖 Hyper-V、VMware、VirtualBox、QEMU/VNC、Proxmox VE 与 Windows 沙盒，并提供只读预设磁盘、沙箱到期自动销毁、画面截图、键鼠注入与管理界面。"
+  },
+  "panel": {
+    "title": "虚拟机",
+    "monitor": "监视",
+    "list": "虚拟机列表",
+    "presets": "预设磁盘",
+    "backend": "后端设置",
+    "grants": "授权管理",
+    "audit": "操作审计"
+  },
+  "action": {
+    "start": "启动",
+    "stop": "停止",
+    "shutdown": "关机",
+    "delete": "删除",
+    "capture": "截图",
+    "refresh": "刷新"
+  },
+  "label": {
+    "sandbox": "沙箱",
+    "persistent": "常规",
+    "expires_in": "剩余 {time}",
+    "no_expiry": "不弃用",
+    "my_vms": "我的",
+    "all_vms": "全部可见",
+    "owner": "属主"
+  }
+}

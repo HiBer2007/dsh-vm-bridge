@@ -1,0 +1,32 @@
+{
+  "meta": {
+    "title": "VM bridge",
+    "description": "Creates and drives virtual machines through the vmbridge kernel: 20 session-scoped tools for Hyper-V, VMware, VirtualBox, QEMU/VNC, Proxmox VE and Windows Sandbox, with read-only preset disks, sandbox expiry, screen capture, input injection and a management UI."
+  },
+  "panel": {
+    "title": "Virtual machines",
+    "monitor": "Monitor",
+    "list": "Virtual machines",
+    "presets": "Preset disks",
+    "backend": "Backend",
+    "grants": "Grants",
+    "audit": "Audit"
+  },
+  "action": {
+    "start": "Start",
+    "stop": "Stop",
+    "shutdown": "Shut down",
+    "delete": "Delete",
+    "capture": "Capture",
+    "refresh": "Refresh"
+  },
+  "label": {
+    "sandbox": "Sandbox",
+    "persistent": "Persistent",
+    "expires_in": "Expires in {time}",
+    "no_expiry": "No expiry",
+    "my_vms": "Mine",
+    "all_vms": "All visible",
+    "owner": "Owner"
+  }
+}

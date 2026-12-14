@@ -455,9 +455,15 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | M2 | ✅ 2026-12-14 | 62 项 doctest 全绿 + 60 项 CLI 契约检查全绿（ctest 2/2）；登记元数据聚合校验（PRESET_REQUIRED_FIELDS 列出全部缺失项）、8 维筛选、SHA-256 校验、只读属性 + DENY ACE、差分盘子盘、被引用时拒删、封盘需 --yes、**篡改镜像被拒**（即使解除保护也因摘要不符返回 PRESET_INTEGRITY_FAILED） |
 | M3 | ✅ 2026-12-14 | 75 项 doctest 全绿 + 69 项 CLI 契约检查全绿（ctest 2/2）；自实现 RFB 3.8 客户端（握手/SetPixelFormat/SetEncodings/Raw 解码/PointerEvent/KeyEvent），进程内测试 RFB 服务端做真实 TCP 往返；`screen capture` 产出合法 PNG（签名+IHDR 尺寸校验）、`screen stream` 多帧、`input send` 指针/点击/滚轮/文本/组合键、`connect info`；键鼠注入由服务端记录验证（含 shift 大写与 ctrl+s 修饰键顺序） |
 | M4 | ✅ 2026-12-14 | 83 项 doctest 全绿 + 70 项 CLI 契约检查 + 26 项 MCP 客户端检查全绿（ctest 3/3）；`vmbridge mcp` 在 Kernel 内实现（stdio JSON-RPC 2.0，协议版本 2025-06-18/2025-03-26/2024-11-05 协商），20 个 `vm_*` 工具与 CLI 同构（参数→argv 复用同一 dispatch），`purpose` schema 必填 + 服务端二次校验，工具失败以 `isError` 结果返回（携带 `error.code`/`op_ref`），未知工具/方法为 JSON-RPC 协议错误；Node 客户端实测：初始化/列工具/增删启停/截图/输入/审计/预设/权限/错误路径/**双会话隔离** |
-| M5 | 进行中 | — |
-| M6–M8 | 未开始 | — |
+| M5 | ✅ 2026-12-14 | 7 项 Node 测试全绿（含**与内核 MCP 目录的漂移比对**、真实工具调用打到 mock、投影折叠、参数翻译、命令/路由注册）；`install_bundle` → `application: applied`，`include:vm-bridge` 行 `fiberPhase: active`；宿主工具目录实测出现全部 **20 个 `vm_*` 工具**；`/vm-bridge/state` 与 `/vm-bridge/screenshot` 已挂载并对无 Cookie 请求返回 401（浏览器鉴权由 `connection.requestRejection` 把关）；沙箱 janitor 定时器与 `/vm`、`/vm-backend`、`/vm-grant` 命令已注册 |
+| M6 | 进行中 | — |
+| M7–M8 | 未开始 | — |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
 
 **M0 已落地的横切设计**（后续里程碑复用）：统一 JSON 信封与稳定错误码、`--session` 会话作用域与 `NO_GRANT`、权限预检 `PERMISSION_INSUFFICIENT`（含 uac-self/delegate/group 三种选项）、审计表 `privilege` 字段、i18n 资源加载与 `--lang`、backend 能力声明与 `implemented` 标志（未实现的后端诚实拒绝而非假装可用）、mock 后端作为 CI/开发基线。
+
+**实施偏差（记录在案）**：
+1. **M5 的 credentials 桥接顺延到 M7**：远程后端（Hyper-V 远程 / QEMU over SSH / PVE API Token）到 M7 才有消费者，先落 `ctx.credentials` 存取只会产生无消费者的死代码。M7 实现远程后端时一并接入，届时补齐凭据页。
+2. **M5 的帧流仍走轮询**：`/vm-bridge/screenshot` 已提供单帧 PNG；WebSocket 实时流推迟到 M6 与监视页一起做（避免先写一个没有消费者的 WS 路由）。
+3. **M5 的 delegate 走 `ctx.shell` 而非 exec-privilege 私有接口**：exec-privilege 替换的正是 `ctx.shell` 提供者，因此把重放交给 `ctx.shell.execute()` 即可在该选择器选定提权级别时以提权令牌运行内核；未引入对 `execPrivilege` 私有服务的依赖。缺 shell 执行器时明确返回 `DELEGATE_UNAVAILABLE` 并提示改用 `uac-self`。
