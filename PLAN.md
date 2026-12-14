@@ -454,8 +454,9 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | M1 | ✅ 2026-12-14 | 47 项 doctest 全绿 + 49 项 CLI 契约检查全绿（ctest 2/2）；跨会话授权 grant/revoke/过期/仅属主可授；沙箱 janitor（dry-run/幂等/跨属主/惰性清扫/过期授权清理）；**真实 UAC 自提权往返**：模拟非管理员 → `PERMISSION_INSUFFICIENT` + `op_ref` → `privilege elevate --mode uac-self` → 提升后的子进程在仍要求 admin 的 mock 上成功建机（证明子进程真有管理员令牌），op_ref 一次性 |
 | M2 | ✅ 2026-12-14 | 62 项 doctest 全绿 + 60 项 CLI 契约检查全绿（ctest 2/2）；登记元数据聚合校验（PRESET_REQUIRED_FIELDS 列出全部缺失项）、8 维筛选、SHA-256 校验、只读属性 + DENY ACE、差分盘子盘、被引用时拒删、封盘需 --yes、**篡改镜像被拒**（即使解除保护也因摘要不符返回 PRESET_INTEGRITY_FAILED） |
 | M3 | ✅ 2026-12-14 | 75 项 doctest 全绿 + 69 项 CLI 契约检查全绿（ctest 2/2）；自实现 RFB 3.8 客户端（握手/SetPixelFormat/SetEncodings/Raw 解码/PointerEvent/KeyEvent），进程内测试 RFB 服务端做真实 TCP 往返；`screen capture` 产出合法 PNG（签名+IHDR 尺寸校验）、`screen stream` 多帧、`input send` 指针/点击/滚轮/文本/组合键、`connect info`；键鼠注入由服务端记录验证（含 shift 大写与 ctrl+s 修饰键顺序） |
-| M4 | 进行中 | — |
-| M5–M8 | 未开始 | — |
+| M4 | ✅ 2026-12-14 | 83 项 doctest 全绿 + 70 项 CLI 契约检查 + 26 项 MCP 客户端检查全绿（ctest 3/3）；`vmbridge mcp` 在 Kernel 内实现（stdio JSON-RPC 2.0，协议版本 2025-06-18/2025-03-26/2024-11-05 协商），20 个 `vm_*` 工具与 CLI 同构（参数→argv 复用同一 dispatch），`purpose` schema 必填 + 服务端二次校验，工具失败以 `isError` 结果返回（携带 `error.code`/`op_ref`），未知工具/方法为 JSON-RPC 协议错误；Node 客户端实测：初始化/列工具/增删启停/截图/输入/审计/预设/权限/错误路径/**双会话隔离** |
+| M5 | 进行中 | — |
+| M6–M8 | 未开始 | — |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
 

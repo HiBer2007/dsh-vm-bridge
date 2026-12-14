@@ -31,6 +31,7 @@
 #include "core/privilege.hpp"
 #include "core/session.hpp"
 #include "core/store.hpp"
+#include "mcp/server.hpp"
 #include "rfb/client.hpp"
 #include "util/args.hpp"
 #include "util/error.hpp"
@@ -133,33 +134,19 @@ void write_text_file(const std::string& utf8_path, const std::string& text) {
 }
 
 // Records the refused command so `privilege elevate --op-ref` can replay exactly
-// this operation under an elevated token, and advertises the reference in the
-// error payload the model reads.
-void attach_pending_request(Context& ctx, const std::vector<std::string>& tokens,
-                            const std::string& fallback_op, Json& envelope,
-                            const Error& error) {
-  std::vector<std::string> replay;
-  replay.reserve(tokens.size());
-  for (std::size_t i = 0; i < tokens.size(); ++i) {
-    const std::string& token = tokens[i];
-    // Never replay launcher-internal plumbing.
-    if (token == "--privilege-elevated") continue;
-    if (token == "--result-file") {
-      ++i;  // skip its value
-      continue;
-    }
-    if (text::starts_with(token, "--result-file=")) continue;
-    replay.push_back(token);
-  }
+// this operation under an elevated token, and returns the error payload the model
+// reads: the original extra fields plus the reference and the ready-made command.
+Json enrich_permission_error(Context& ctx, const Args& args, const Error& error) {
+  Json extra = error.extra();
 
-  std::string op = fallback_op;
-  if (const auto from_error = error.extra().find("op");
-      from_error != error.extra().end() && from_error->is_string()) {
+  std::string op = "unknown";
+  if (const auto from_error = extra.find("op"); from_error != extra.end() &&
+                                              from_error->is_string()) {
     op = from_error->get<std::string>();
   }
 
   Json payload = Json::object();
-  payload["argv"] = replay;
+  payload["argv"] = args.to_tokens();
   payload["op"] = op;
   payload["session"] = ctx.session;
   payload["exe"] = current_executable_path();
@@ -168,9 +155,10 @@ void attach_pending_request(Context& ctx, const std::vector<std::string>& tokens
   ctx.store->privilege_request_add(ref, ctx.session, op, payload);
   ctx.store->privilege_request_purge(24 * 3600);
 
-  envelope["error"]["op_ref"] = ref;
-  envelope["error"]["elevate_command"] =
+  extra["op_ref"] = ref;
+  extra["elevate_command"] =
       "vmbridge privilege elevate --mode uac-self --op-ref " + ref;
+  return extra;
 }
 
 // Every mutating command records what it did, for whom and under which token.
@@ -1686,9 +1674,11 @@ std::string builtin_help() {
       "  backend list|status|test     Inspect backends and their capabilities\n"
       "  privilege status             Show token level and required privileges per backend\n"
       "  vm create|list|get|start|stop|shutdown|pause|resume|delete|configure|state\n"
-      "  preset list|get              Query read-only preset disks\n"
-      "  auth list                    List cross-session access grants\n"
+      "  preset list|get|register|import|remove\n"
+      "  auth list|grant|revoke|requests\n"
       "  audit list                   Read the operation audit trail\n"
+      "  janitor [--daemon]           Destroy expired sandboxes\n"
+      "  mcp                          Serve the MCP protocol on stdin/stdout\n"
       "\n"
       "Global options:\n"
       "  --session <id>     Session scope (agents inject this; CLI defaults to local-cli)\n"
@@ -1725,10 +1715,187 @@ Json cmd_help(const Args& args) {
 // Entry point
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Builds the per-invocation context both channels share (CLI process and the
+// long-running MCP server).
+std::unique_ptr<Context> make_context(const Paths& probe_paths, const Args& args) {
+  auto ctx = std::make_unique<Context>();
+  ctx->paths = probe_paths;
+  ctx->paths.ensure_directories();
+  ctx->store = std::make_unique<Store>(ctx->paths.state_db);
+  ctx->registry = std::make_unique<BackendRegistry>(&ctx->paths, ctx->store.get());
+  ctx->session = resolve_session_id(args);
+  {
+    const char* env_session = std::getenv("VMBRIDGE_SESSION");
+    ctx->explicit_session =
+        args.has("session") || (env_session != nullptr && *env_session != '\0');
+  }
+  {
+    const char* env_dsh = std::getenv("VMBRIDGE_DSH");
+    ctx->dsh_mode = env_dsh != nullptr && std::string(env_dsh) == "1";
+  }
+  ctx->user_context = !ctx->explicit_session && !ctx->dsh_mode;
+  // The elevated child of `privilege elevate` must observe the real token, never
+  // a simulated one inherited from the launcher's environment.
+  if (args.flag("privilege-elevated")) set_fake_token_suppressed(true);
+  ctx->token = current_token();
+  return ctx;
+}
+
+}  // namespace
+
+namespace {
+Json dispatch_command_inner(Context& ctx, const Args& raw_args);
+}  // namespace
+
+// Runs one command group against an existing context and returns its data
+// payload. Throws Error on failure. Shared by the CLI and the MCP server so both
+// channels cannot drift apart.
+Json dispatch_command(Context& ctx, const Args& raw_args) {
+  try {
+    return dispatch_command_inner(ctx, raw_args);
+  } catch (const Error& error) {
+    if (error.code() != ErrorCode::PermissionInsufficient) throw;
+    // Attach the one-shot elevation reference in one place, so the CLI envelope
+    // and the MCP tool error carry identical guidance.
+    throw Error(error.code(), error.what(), enrich_permission_error(ctx, raw_args, error));
+  }
+}
+
+namespace {
+
+Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
+  const auto& positionals = raw_args.positionals();
+  if (positionals.empty()) {
+    fail(ErrorCode::InvalidArgument, "No command given",
+         {{"hint", "run `vmbridge help`"}});
+  }
+
+  // `vm start <id>`: lift one positional id into the uniform option space so
+  // command handlers only ever read options.
+  Args args = raw_args;
+  if (positionals.size() > 2 && !args.has("id")) {
+    args.set_option("id", positionals[2]);
+  }
+
+  const std::string& group = positionals[0];
+  const std::string verb = positionals.size() > 1 ? positionals[1] : std::string();
+
+  // Lazy expiry sweep: sandboxes are disposable by contract, so a VM command
+  // cleans up anything already past its deadline before it runs.
+  if (group == "vm" && !args.flag("no-wipe")) {
+    try {
+      sweep_expired(ctx, false);
+    } catch (const Error&) {
+      // Cleanup must never block the requested command.
+    }
+  }
+
+  auto need_verb = [&](const char* what) -> const std::string& {
+    if (verb.empty()) {
+      fail(ErrorCode::InvalidArgument,
+           std::string("Missing subcommand for '") + what + "'", {{"group", what}});
+    }
+    return verb;
+  };
+
+  if (group == "version") {
+    return cmd_version();
+  }
+  if (group == "status") {
+    return cmd_status(ctx);
+  }
+  if (group == "help") {
+    return cmd_help(args);
+  }
+  if (group == "setup") {
+    return cmd_setup(ctx, args);
+  }
+  if (group == "backend") {
+    const std::string& sub = need_verb("backend");
+    if (sub == "list") return cmd_backend_list(ctx, args);
+    if (sub == "status") return cmd_backend_status(ctx, args);
+    if (sub == "test") return cmd_backend_test(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown backend subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "privilege") {
+    const std::string& sub = need_verb("privilege");
+    if (sub == "status") return cmd_privilege_status(ctx);
+    if (sub == "elevate") return cmd_privilege_elevate(ctx, args);
+    if (sub == "grant-group") return cmd_privilege_grant_group(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown privilege subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "vm") {
+    const std::string& sub = need_verb("vm");
+    if (sub == "create") return cmd_vm_create(ctx, args);
+    if (sub == "list") return cmd_vm_list(ctx, args);
+    if (sub == "get") return cmd_vm_get(ctx, args);
+    if (sub == "start" || sub == "stop" || sub == "shutdown" || sub == "pause" ||
+        sub == "resume") {
+      return cmd_vm_power(ctx, args, sub);
+    }
+    if (sub == "delete") return cmd_vm_delete(ctx, args);
+    if (sub == "configure") return cmd_vm_configure(ctx, args);
+    if (sub == "state") return cmd_vm_state(ctx, args);
+    if (sub == "snapshot") not_implemented("vm snapshot", "M7");
+    fail(ErrorCode::InvalidArgument, "Unknown vm subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "preset") {
+    const std::string& sub = need_verb("preset");
+    if (sub == "list") return cmd_preset_list(ctx, args);
+    if (sub == "get") return cmd_preset_get(ctx, args);
+    if (sub == "register") return cmd_preset_register(ctx, args, args.has("from-vm"));
+    if (sub == "import") return cmd_preset_register(ctx, args, false);
+    if (sub == "remove") return cmd_preset_remove(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown preset subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "auth") {
+    const std::string& sub = need_verb("auth");
+    if (sub == "list") return cmd_auth_list(ctx, args);
+    if (sub == "grant") return cmd_auth_grant(ctx, args);
+    if (sub == "revoke") return cmd_auth_revoke(ctx, args);
+    if (sub == "requests") return cmd_auth_requests(ctx);
+    fail(ErrorCode::InvalidArgument, "Unknown auth subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "audit") {
+    const std::string& sub = need_verb("audit");
+    if (sub == "list") return cmd_audit_list(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown audit subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "janitor") {
+    return cmd_janitor(ctx, args);
+  }
+  if (group == "screen") {
+    const std::string& sub = need_verb("screen");
+    if (sub == "capture") return cmd_screen_capture(ctx, args);
+    if (sub == "stream") return cmd_screen_stream(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown screen subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "input") {
+    const std::string& sub = need_verb("input");
+    if (sub == "send") return cmd_input_send(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown input subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "connect") {
+    const std::string& sub = need_verb("connect");
+    if (sub == "info") return cmd_connect_info(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown connect subcommand: " + sub, {{"verb", sub}});
+  }
+  if (group == "mcp") {
+    fail(ErrorCode::InvalidArgument,
+         "The MCP server is entered from the process entry point, not through dispatch",
+         {{"group", group}});
+  }
+  fail(ErrorCode::InvalidArgument, "Unknown command group: " + group,
+       {{"group", group}, {"hint", "run `vmbridge help`"}});
+}
+
+}  // namespace
+
 int run(const std::vector<std::string>& tokens) {
   bool pretty = false;
   std::string result_file;
-  std::string op_name;
   std::unique_ptr<Context> ctx;
   Json envelope = Json::object();
   int exit_code = 0;
@@ -1753,197 +1920,18 @@ int run(const std::vector<std::string>& tokens) {
       envelope = ok_envelope(cmd_version());
     } else if (args.flag("help") || positionals.empty()) {
       envelope = ok_envelope(cmd_help(args));
+    } else if (positionals[0] == "mcp") {
+      // The stdio MCP server owns stdout: it speaks JSON-RPC there and prints no
+      // envelope of its own.
+      ctx = make_context(probe_paths, args);
+      return mcp::serve(*ctx);
     } else {
-      const std::string group = positionals[0];
-      const std::string verb = positionals.size() > 1 ? positionals[1] : std::string();
-      op_name = verb.empty() ? group : group + "." + verb;
-
-      ctx = std::make_unique<Context>();
-      ctx->paths = probe_paths;
-      ctx->paths.ensure_directories();
-      ctx->store = std::make_unique<Store>(ctx->paths.state_db);
-      ctx->registry = std::make_unique<BackendRegistry>(&ctx->paths, ctx->store.get());
-      ctx->session = resolve_session_id(args);
-      {
-        const char* env_session = std::getenv("VMBRIDGE_SESSION");
-        ctx->explicit_session =
-            args.has("session") || (env_session != nullptr && *env_session != '\0');
-      }
-      {
-        const char* env_dsh = std::getenv("VMBRIDGE_DSH");
-        ctx->dsh_mode = env_dsh != nullptr && std::string(env_dsh) == "1";
-      }
-      ctx->user_context = !ctx->explicit_session && !ctx->dsh_mode;
-      // The elevated child of `privilege elevate` must observe the real token,
-      // never a simulated one inherited from the launcher's environment.
-      if (args.flag("privilege-elevated")) set_fake_token_suppressed(true);
-      ctx->token = current_token();
-
-      // `vm start <id>`: lift one positional id into the uniform option space so
-      // command handlers only ever read options.
-      Args effective = args;
-      if (positionals.size() > 2 && !effective.has("id")) {
-        effective.set_option("id", positionals[2]);
-      }
-
-      // Lazy expiry sweep: sandboxes are disposable by contract, so a VM command
-      // cleans up anything already past its deadline before it runs.
-      if (group == "vm" && !args.flag("no-wipe")) {
-        try {
-          sweep_expired(*ctx, false);
-        } catch (const Error&) {
-          // Cleanup must never block the requested command.
-        }
-      }
-
-      Json data = Json::object();
-
-      auto need_verb = [&](const char* what) -> const std::string& {
-        if (verb.empty()) {
-          fail(ErrorCode::InvalidArgument,
-               std::string("Missing subcommand for '") + what + "'", {{"group", what}});
-        }
-        return verb;
-      };
-
-      if (group == "version") {
-        data = cmd_version();
-      } else if (group == "status") {
-        data = cmd_status(*ctx);
-      } else if (group == "help") {
-        data = cmd_help(effective);
-      } else if (group == "setup") {
-        data = cmd_setup(*ctx, effective);
-      } else if (group == "backend") {
-        const std::string& sub = need_verb("backend");
-        if (sub == "list") {
-          data = cmd_backend_list(*ctx, effective);
-        } else if (sub == "status") {
-          data = cmd_backend_status(*ctx, effective);
-        } else if (sub == "test") {
-          data = cmd_backend_test(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown backend subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "privilege") {
-        const std::string& sub = need_verb("privilege");
-        if (sub == "status") {
-          data = cmd_privilege_status(*ctx);
-        } else if (sub == "elevate") {
-          data = cmd_privilege_elevate(*ctx, effective);
-        } else if (sub == "grant-group") {
-          data = cmd_privilege_grant_group(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown privilege subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "vm") {
-        const std::string& sub = need_verb("vm");
-        if (sub == "create") {
-          data = cmd_vm_create(*ctx, effective);
-        } else if (sub == "list") {
-          data = cmd_vm_list(*ctx, effective);
-        } else if (sub == "get") {
-          data = cmd_vm_get(*ctx, effective);
-        } else if (sub == "start" || sub == "stop" || sub == "shutdown" || sub == "pause" ||
-                   sub == "resume") {
-          data = cmd_vm_power(*ctx, effective, sub);
-        } else if (sub == "delete") {
-          data = cmd_vm_delete(*ctx, effective);
-        } else if (sub == "configure") {
-          data = cmd_vm_configure(*ctx, effective);
-        } else if (sub == "state") {
-          data = cmd_vm_state(*ctx, effective);
-        } else if (sub == "snapshot") {
-          not_implemented("vm snapshot", "M2");
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown vm subcommand: " + sub, {{"verb", sub}});
-        }
-      } else if (group == "preset") {
-        const std::string& sub = need_verb("preset");
-        if (sub == "list") {
-          data = cmd_preset_list(*ctx, effective);
-        } else if (sub == "get") {
-          data = cmd_preset_get(*ctx, effective);
-        } else if (sub == "register") {
-          data = cmd_preset_register(*ctx, effective, effective.has("from-vm"));
-        } else if (sub == "import") {
-          data = cmd_preset_register(*ctx, effective, false);
-        } else if (sub == "remove") {
-          data = cmd_preset_remove(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown preset subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "auth") {
-        const std::string& sub = need_verb("auth");
-        if (sub == "list") {
-          data = cmd_auth_list(*ctx, effective);
-        } else if (sub == "grant") {
-          data = cmd_auth_grant(*ctx, effective);
-        } else if (sub == "revoke") {
-          data = cmd_auth_revoke(*ctx, effective);
-        } else if (sub == "requests") {
-          data = cmd_auth_requests(*ctx);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown auth subcommand: " + sub, {{"verb", sub}});
-        }
-      } else if (group == "audit") {
-        const std::string& sub = need_verb("audit");
-        if (sub == "list") {
-          data = cmd_audit_list(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown audit subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "janitor") {
-        data = cmd_janitor(*ctx, effective);
-      } else if (group == "screen") {
-        const std::string& sub = need_verb("screen");
-        if (sub == "capture") {
-          data = cmd_screen_capture(*ctx, effective);
-        } else if (sub == "stream") {
-          data = cmd_screen_stream(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown screen subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "input") {
-        const std::string& sub = need_verb("input");
-        if (sub == "send") {
-          data = cmd_input_send(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown input subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "connect") {
-        const std::string& sub = need_verb("connect");
-        if (sub == "info") {
-          data = cmd_connect_info(*ctx, effective);
-        } else {
-          fail(ErrorCode::InvalidArgument, "Unknown connect subcommand: " + sub,
-               {{"verb", sub}});
-        }
-      } else if (group == "mcp") {
-        not_implemented("mcp", "M4");
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown command group: " + group,
-             {{"group", group}, {"hint", "run `vmbridge help`"}});
-      }
-
-      envelope = ok_envelope(std::move(data));
+      ctx = make_context(probe_paths, args);
+      envelope = ok_envelope(dispatch_command(*ctx, args));
     }
   } catch (const Error& error) {
     exit_code = 1;
     envelope = error_envelope(error);
-    if (error.code() == ErrorCode::PermissionInsufficient && ctx != nullptr) {
-      try {
-        attach_pending_request(*ctx, tokens, op_name, envelope, error);
-      } catch (const Error&) {
-        // Never mask the original permission error.
-      }
-    }
   } catch (const std::exception& error) {
     exit_code = 1;
     envelope = error_envelope(Error(ErrorCode::Internal, error.what()));

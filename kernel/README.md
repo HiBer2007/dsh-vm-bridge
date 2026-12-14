@@ -15,7 +15,8 @@ plan; this file documents how to build, run and test what exists today.
 | M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
 | M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
 | M3 | screen capture and input injection: RFB 3.8 client, in-process test RFB server, PNG via WIC | **done** |
-| M4 | `vmbridge mcp` stdio server | next |
+| M4 | `vmbridge mcp` stdio server: 20 tools, purpose enforcement, session scoping | **done** |
+| M5 | DSH plugin host half (tools, projections, delegate elevation) | next |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | planned |
 
 Backends other than `mock` currently report availability but refuse operations
@@ -134,6 +135,39 @@ vmbridge auth revoke --id <grant-id>
   refused rather than silently granting.
 * `--until` accepts an ISO-8601 UTC instant or a relative duration; expired grants
   stop working immediately and are purged by the janitor.
+
+## MCP server (M4)
+
+`vmbridge mcp` speaks MCP over stdin/stdout, newline-delimited JSON-RPC 2.0. It
+runs inside the kernel, so there is no Node runtime and no second implementation
+of the tool semantics: each tool translates its arguments into the equivalent CLI
+tokens and calls the same dispatcher the CLI uses. Scoping, auditing and the
+privilege gate therefore behave identically on both channels.
+
+| Method | Behaviour |
+|---|---|
+| `initialize` | Echoes a supported `protocolVersion` (2025-06-18, 2025-03-26, 2024-11-05) or the newest one, advertises `capabilities.tools` |
+| `tools/list` | The 20 `vm_*` tools with JSON Schemas |
+| `tools/call` | Runs the tool; failures come back as `isError: true` with a JSON payload carrying `error.code` |
+| `ping` | Empty result |
+| `resources/list`, `prompts/list` | Empty lists (probing clients stay happy) |
+| unknown method | JSON-RPC error `-32601` |
+
+`purpose` is mandatory for every tool: the schema requires it (1–120 characters)
+and the server rejects a call that omits it, so the audit trail can never contain
+an unexplained operation.
+
+A tool failure is a *result*, not a protocol error — that is what lets a model
+read `PERMISSION_INSUFFICIENT`, see the `op_ref` and retry through
+`vm_privilege_elevate`. Unknown tools and unknown methods are protocol errors.
+
+`vm_auth_request` is deliberately the one tool that does not touch the store: it
+returns `status: requires_user_action` plus the exact `auth grant` command, because
+a session may never widen its own visibility.
+
+The session comes from `--session` (or `VMBRIDGE_SESSION`); two servers with
+different sessions over the same store cannot see each other's VMs, which the
+client test asserts end to end.
 
 ## Screen and input (M3)
 

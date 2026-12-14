@@ -44,6 +44,10 @@ class Args {
   // the uniform option space).
   void set_option(const std::string& name, const std::string& value);
 
+  // Rebuilds an equivalent argument vector: positionals, then options, then
+  // switches. Used to replay a refused command under an elevated token.
+  std::vector<std::string> to_tokens() const;
+
  private:
   std::vector<std::string> positionals_;
   std::map<std::string, std::vector<std::string>> options_;

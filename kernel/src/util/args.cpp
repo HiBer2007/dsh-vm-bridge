@@ -121,4 +121,18 @@ void Args::set_option(const std::string& name, const std::string& value) {
   options_[name].push_back(value);
 }
 
+std::vector<std::string> Args::to_tokens() const {
+  std::vector<std::string> tokens = positionals_;
+  for (const auto& [name, values] : options_) {
+    for (const auto& value : values) {
+      tokens.push_back("--" + name);
+      tokens.push_back(value);
+    }
+  }
+  for (const auto& name : switches_) {
+    tokens.push_back("--" + name);
+  }
+  return tokens;
+}
+
 }  // namespace vmb

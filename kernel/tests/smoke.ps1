@@ -609,10 +609,17 @@ try {
     $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
   }
 
-  Check 'unimplemented groups report NOT_IMPLEMENTED with a milestone' {
-    $r = Invoke-Vmbridge @('mcp')
+  Check 'unimplemented subcommands report NOT_IMPLEMENTED with a milestone' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', '--id', 'ffffffffffff')
     $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_IMPLEMENTED' -and
-      $r.json.error.milestone -eq 'M4'
+      $r.json.error.milestone -eq 'M7'
+  }
+
+  Check 'mcp and the newer command groups are documented in help' {
+    $r = Invoke-Vmbridge @('help')
+    $usage = $r.json.data.usage
+    $r.exit -eq 0 -and $usage.Contains('mcp') -and $usage.Contains('screen') -and
+      $usage.Contains('janitor') -and $usage.Contains('--no-wipe')
   }
 
   # ---- i18n ---------------------------------------------------------------

@@ -64,6 +64,8 @@ set(VMB_SOURCES
   src/backends/probe_util.cpp
   src/backends/mock.cpp
   src/backends/probes.cpp
+  src/mcp/tools.cpp
+  src/mcp/server.cpp
   src/cli/dispatch.cpp
 )
 
@@ -106,6 +108,7 @@ add_executable(vmbridge_tests
   tests/test_janitor.cpp
   tests/test_presets.cpp
   tests/test_rfb.cpp
+  tests/test_mcp.cpp
   tests/test_mock_backend.cpp)
 target_link_libraries(vmbridge_tests PRIVATE vmb_core)
 add_test(NAME unit COMMAND vmbridge_tests)
@@ -115,4 +118,13 @@ if(WIN32)
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass
             -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.ps1
             -Exe $<TARGET_FILE:vmbridge>)
+endif()
+
+# The MCP server is exercised by a real stdio client (Node is present wherever the
+# harness itself runs).
+find_program(NODE_EXECUTABLE node)
+if(NODE_EXECUTABLE)
+  add_test(NAME mcp_client
+    COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp-client.mjs
+            $<TARGET_FILE:vmbridge>)
 endif()
