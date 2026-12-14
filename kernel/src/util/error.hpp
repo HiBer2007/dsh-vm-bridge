@@ -2,6 +2,7 @@
 // Copyright (C) 2026 HiBer2007
 #pragma once
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +19,8 @@ enum class ErrorCode {
   AlreadyExists,
   NoGrant,
   PermissionInsufficient,
+  ElevationDenied,
+  ElevationFailed,
   BackendUnsupported,
   BackendError,
   PresetRequiredFields,
@@ -32,6 +35,10 @@ enum class ErrorCode {
 
 // UPPER_SNAKE wire name of a code, e.g. "PERMISSION_INSUFFICIENT".
 const char* error_code_name(ErrorCode code) noexcept;
+
+// Inverse of error_code_name; nullopt for unknown names (used when relaying an
+// elevated child process result).
+std::optional<ErrorCode> error_code_from_name(const std::string& name) noexcept;
 
 class Error : public std::runtime_error {
  public:

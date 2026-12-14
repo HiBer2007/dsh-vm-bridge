@@ -203,6 +203,171 @@ try {
     $r.json.data.total -ge 1 -and ($r.json.data.vms | Where-Object { $_.name -eq 'owner-only' })
   }
 
+  # ---- cross-session authorization (M1) ------------------------------------
+  Check 'grant requires explicit confirmation without --yes' {
+    $owner = Invoke-Vmbridge @('vm', 'create', '--name', 'grant-src', '--disposition',
+      'persistent')
+    $r = Invoke-Vmbridge @('auth', 'grant', '--to', 'guest-session', '--all')
+    $script:grantVmId = $owner.json.data.id
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT' -and
+      ($r.json.error.hint -ne $null)
+  }
+
+  Check 'grant with --yes opens exactly one VM to another session' {
+    $r = Invoke-Vmbridge @('auth', 'grant', '--to', 'guest-session', '--vm',
+      $script:grantVmId, '--yes')
+    $guest = Invoke-Vmbridge @('vm', 'get', $script:grantVmId, '--session', 'guest-session')
+    $script:grantId = $r.json.data.id
+    $r.exit -eq 0 -and $r.json.data.grantee_session -eq 'guest-session' -and
+      $r.json.data.scope -eq 'vm' -and $guest.exit -eq 0 -and
+      $guest.json.data.id -eq $script:grantVmId
+  }
+
+  Check 'granted session can operate the VM, other sessions still cannot' {
+    $granted = Invoke-Vmbridge @('vm', 'start', $script:grantVmId, '--session',
+      'guest-session')
+    $other = Invoke-Vmbridge @('vm', 'get', $script:grantVmId, '--session', 'third-session')
+    $granted.exit -eq 0 -and $granted.json.data.state -eq 'running' -and
+      $other.json.error.code -eq 'NO_GRANT'
+  }
+
+  Check 'revoking the grant closes access again' {
+    $revoked = Invoke-Vmbridge @('auth', 'revoke', '--id', $script:grantId)
+    $after = Invoke-Vmbridge @('vm', 'get', $script:grantVmId, '--session', 'guest-session')
+    $revoked.exit -eq 0 -and $revoked.json.data.count -eq 1 -and
+      $after.json.error.code -eq 'NO_GRANT'
+  }
+
+  Check 'grants can expire' {
+    [void](Invoke-Vmbridge @('auth', 'grant', '--to', 'short-live', '--vm',
+      $script:grantVmId, '--until', '+1s', '--yes'))
+    Start-Sleep -Milliseconds 1600
+    $r = Invoke-Vmbridge @('vm', 'get', $script:grantVmId, '--session', 'short-live')
+    $r.json.error.code -eq 'NO_GRANT'
+  }
+
+  Check 'a past --until is rejected' {
+    $r = Invoke-Vmbridge @('auth', 'grant', '--to', 'someone', '--vm', $script:grantVmId,
+      '--until', '2000-01-01T00:00:00Z', '--yes')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'only the owner can grant access to a VM' {
+    $r = Invoke-Vmbridge @('auth', 'grant', '--to', 'x', '--vm', $script:grantVmId,
+      '--yes', '--session', 'not-the-owner')
+    $r.exit -eq 1 -and $r.json.error.code -in @('NOT_FOUND', 'NO_GRANT')
+  }
+
+  Check 'auth requests reports the M5 card flow' {
+    $r = Invoke-Vmbridge @('auth', 'requests')
+    $r.exit -eq 0 -and $r.json.data.requests.Count -eq 0 -and $r.json.data.note
+  }
+
+  # ---- sandbox janitor (M1) ------------------------------------------------
+  Check 'janitor dry-run reports an expired sandbox without destroying it' {
+    $sandbox = Invoke-Vmbridge @('vm', 'create', '--name', 'janitor-target',
+      '--disposition', 'sandbox', '--expire-at', '+1s')
+    $id = $sandbox.json.data.id
+    $script:janitorSandboxId = $id
+    Start-Sleep -Milliseconds 1600
+    $dry = Invoke-Vmbridge @('janitor', '--dry-run', '--no-wipe')
+    $still = Invoke-Vmbridge @('vm', 'get', $id, '--no-wipe')
+    $dry.exit -eq 0 -and $dry.json.data.examined -ge 1 -and
+      ($dry.json.data.details | Where-Object { $_.vm_id -eq $id -and
+        $_.action -eq 'would-expire' }) -and $still.exit -eq 0
+  }
+
+  Check 'janitor destroys the expired sandbox and its backend record' {
+    $run = Invoke-Vmbridge @('janitor', '--no-wipe')
+    $after = Invoke-Vmbridge @('vm', 'get', $script:janitorSandboxId, '--no-wipe')
+    $run.exit -eq 0 -and $run.json.data.destroyed -ge 1 -and
+      $after.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'a VM command lazily sweeps expired sandboxes' {
+    $sandbox = Invoke-Vmbridge @('vm', 'create', '--name', 'lazy-target',
+      '--disposition', 'sandbox', '--expire-at', '+1s')
+    $id = $sandbox.json.data.id
+    Start-Sleep -Milliseconds 1600
+    $list = Invoke-Vmbridge @('vm', 'list')
+    $gone = $list.json.data.vms | Where-Object { $_.id -eq $id }
+    $list.exit -eq 0 -and ($null -eq $gone)
+  }
+
+  Check 'a non-expired sandbox survives a sweep' {
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'survivor', '--disposition',
+      'sandbox', '--expire-at', '+1h')
+    $sweep = Invoke-Vmbridge @('janitor', '--no-wipe')
+    $check = Invoke-Vmbridge @('vm', 'get', $r.json.data.id, '--no-wipe')
+    $r.exit -eq 0 -and $check.exit -eq 0
+  }
+
+  # ---- privilege elevation round-trip (M1) --------------------------------
+  # Both hooks stay set across the whole check: the refusal must come from a
+  # simulated non-elevated token, and the elevated child must still satisfy the
+  # admin requirement. That only passes if the child really holds an admin token,
+  # which is what makes this a genuine UAC round-trip rather than a replay.
+  Check 'refused operation offers op_ref and uac-self completes it with a real admin token' {
+    $env:VMBRIDGE_FAKE_TOKEN = 'none'
+    $env:VMBRIDGE_MOCK_PRIVILEGE = 'admin'
+    try {
+      $failed = Invoke-Vmbridge @('vm', 'create', '--name', 'elevate-me', '--disposition',
+        'persistent', '--purpose', 'elevation round trip')
+      $script:opRef = $failed.json.error.op_ref
+      $refused =
+        $failed.exit -eq 1 -and $failed.json.error.code -eq 'PERMISSION_INSUFFICIENT' -and
+        $script:opRef -and $failed.json.error.elevate_command.Contains($script:opRef)
+
+      $elevated = Invoke-Vmbridge @('privilege', 'elevate', '--mode', 'uac-self',
+        '--op-ref', $script:opRef)
+      $created = $elevated.json.data.result
+      $visible = Invoke-Vmbridge @('vm', 'list', '--no-wipe')
+      $refused -and $elevated.exit -eq 0 -and $elevated.json.data.elevated -eq $true -and
+        $created.name -eq 'elevate-me' -and
+        ($visible.json.data.vms | Where-Object { $_.id -eq $created.id })
+    } finally {
+      Remove-Item Env:\VMBRIDGE_FAKE_TOKEN -ErrorAction SilentlyContinue
+      Remove-Item Env:\VMBRIDGE_MOCK_PRIVILEGE -ErrorAction SilentlyContinue
+    }
+  }
+
+  Check 'an op_ref is one-shot' {
+    $r = Invoke-Vmbridge @('privilege', 'elevate', '--mode', 'uac-self', '--op-ref',
+      $script:opRef)
+    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'unknown op_ref is NOT_FOUND' {
+    $r = Invoke-Vmbridge @('privilege', 'elevate', '--mode', 'uac-self', '--op-ref',
+      'doesnotexist')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'delegate elevation is reserved for the DSH plugin (M5)' {
+    $r = Invoke-Vmbridge @('privilege', 'elevate', '--mode', 'delegate', '--op-ref', 'x')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_IMPLEMENTED' -and
+      $r.json.error.milestone -eq 'M5'
+  }
+
+  Check 'privilege grant-group reports the one-time group command' {
+    $r = Invoke-Vmbridge @('privilege', 'grant-group', '--dry-run')
+    $r.exit -eq 0 -and $r.json.data.dry_run -eq $true -and
+      $r.json.data.applied -eq $false -and
+      $r.json.data.command.Contains('net localgroup')
+  }
+
+  Check 'privilege status explains the elevation options for admin backends' {
+    $env:VMBRIDGE_FAKE_TOKEN = 'none'
+    try {
+      $r = Invoke-Vmbridge @('privilege', 'status')
+      $hyperv = $r.json.data.backends | Where-Object { $_.id -eq 'hyperv' }
+      $ids = @($hyperv.options | ForEach-Object { $_.id })
+      $r.exit -eq 0 -and $hyperv.satisfied -eq $false -and ($ids -contains 'uac-self')
+    } finally {
+      Remove-Item Env:\VMBRIDGE_FAKE_TOKEN -ErrorAction SilentlyContinue
+    }
+  }
+
   # ---- privilege gate -----------------------------------------------------
   # Uses the documented test hooks: VMBRIDGE_FAKE_TOKEN=none simulates a
   # non-elevated session and VMBRIDGE_MOCK_PRIVILEGE=admin makes mock

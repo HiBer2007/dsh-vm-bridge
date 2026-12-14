@@ -607,6 +607,48 @@ std::vector<AuditRecord> Store::audit_list(const std::string& session, const std
 std::string Store::now() const { return text::now_iso8601(); }
 
 // ---------------------------------------------------------------------------
+// pending elevation requests
+// ---------------------------------------------------------------------------
+
+void Store::privilege_request_add(const std::string& ref, const std::string& session,
+                                  const std::string& op, const Json& payload) {
+  Stmt stmt(db_,
+            "INSERT OR REPLACE INTO privilege_requests(ref, session, op, args, created_at) "
+            "VALUES(?,?,?,?,?)");
+  stmt.bind(1, ref).bind(2, session).bind(3, op).bind(4, dump_json_text(payload)).bind(
+      5, now());
+  stmt.step();
+}
+
+bool Store::privilege_request_get(const std::string& ref, std::string* session,
+                                  std::string* op, Json* payload) const {
+  Stmt stmt(const_cast<Db&>(db_),
+            "SELECT session, op, args FROM privilege_requests WHERE ref = ?");
+  stmt.bind(1, ref);
+  if (!stmt.step()) return false;
+  if (session != nullptr) *session = stmt.text(0);
+  if (op != nullptr) *op = stmt.text(1);
+  if (payload != nullptr) *payload = parse_json_text(stmt.text(2));
+  return true;
+}
+
+bool Store::privilege_request_remove(const std::string& ref) {
+  Stmt stmt(db_, "DELETE FROM privilege_requests WHERE ref = ?");
+  stmt.bind(1, ref);
+  stmt.step();
+  return db_.changes() > 0;
+}
+
+int Store::privilege_request_purge(int max_age_seconds) {
+  const std::int64_t cutoff =
+      *text::parse_instant(now()) - static_cast<std::int64_t>(max_age_seconds);
+  Stmt stmt(db_, "DELETE FROM privilege_requests WHERE created_at < ?");
+  stmt.bind(1, text::to_iso8601(cutoff));
+  stmt.step();
+  return db_.changes();
+}
+
+// ---------------------------------------------------------------------------
 // JSON views
 // ---------------------------------------------------------------------------
 

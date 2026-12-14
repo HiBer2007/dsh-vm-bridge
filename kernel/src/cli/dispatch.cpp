@@ -7,22 +7,32 @@
 
 #include "cli/dispatch.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/backends.hpp"
 #include "core/context.hpp"
+#include "core/elevation.hpp"
 #include "core/i18n.hpp"
+#include "core/janitor.hpp"
 #include "core/paths.hpp"
 #include "core/privilege.hpp"
 #include "core/session.hpp"
 #include "core/store.hpp"
 #include "util/args.hpp"
 #include "util/error.hpp"
+#include "util/process.hpp"
 #include "util/text.hpp"
 
 #ifndef VMBRIDGE_VERSION
@@ -80,6 +90,84 @@ std::int64_t now_seconds() {
 
 std::string meta_or(const Context& ctx, const char* key, const std::string& fallback) {
   return ctx.store->meta_get(key, fallback);
+}
+
+[[noreturn]] void not_implemented(const std::string& op, const std::string& milestone);
+
+// ---------------------------------------------------------------------------
+// Small IO helpers
+// ---------------------------------------------------------------------------
+
+bool stdin_is_console() {
+  DWORD mode = 0;
+  return ::GetConsoleMode(::GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
+bool confirm_on_console(const std::string& question) {
+  std::cerr << question << " [y/N] " << std::flush;
+  std::string line;
+  if (!std::getline(std::cin, line)) return false;
+  const std::string answer = text::to_lower(text::trim(line));
+  return answer == "y" || answer == "yes";
+}
+
+Json read_json_file(const std::string& utf8_path) {
+  std::ifstream in(path_from_utf8(utf8_path), std::ios::binary);
+  if (!in) return Json();
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  try {
+    return Json::parse(buffer.str());
+  } catch (...) {
+    return Json();
+  }
+}
+
+void write_text_file(const std::string& utf8_path, const std::string& text) {
+  std::ofstream out(path_from_utf8(utf8_path), std::ios::binary | std::ios::trunc);
+  if (!out) return;
+  out << text;
+}
+
+// Records the refused command so `privilege elevate --op-ref` can replay exactly
+// this operation under an elevated token, and advertises the reference in the
+// error payload the model reads.
+void attach_pending_request(Context& ctx, const std::vector<std::string>& tokens,
+                            const std::string& fallback_op, Json& envelope,
+                            const Error& error) {
+  std::vector<std::string> replay;
+  replay.reserve(tokens.size());
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const std::string& token = tokens[i];
+    // Never replay launcher-internal plumbing.
+    if (token == "--privilege-elevated") continue;
+    if (token == "--result-file") {
+      ++i;  // skip its value
+      continue;
+    }
+    if (text::starts_with(token, "--result-file=")) continue;
+    replay.push_back(token);
+  }
+
+  std::string op = fallback_op;
+  if (const auto from_error = error.extra().find("op");
+      from_error != error.extra().end() && from_error->is_string()) {
+    op = from_error->get<std::string>();
+  }
+
+  Json payload = Json::object();
+  payload["argv"] = replay;
+  payload["op"] = op;
+  payload["session"] = ctx.session;
+  payload["exe"] = current_executable_path();
+
+  const std::string ref = text::new_id(10);
+  ctx.store->privilege_request_add(ref, ctx.session, op, payload);
+  ctx.store->privilege_request_purge(24 * 3600);
+
+  envelope["error"]["op_ref"] = ref;
+  envelope["error"]["elevate_command"] =
+      "vmbridge privilege elevate --mode uac-self --op-ref " + ref;
 }
 
 // Every mutating command records what it did, for whom and under which token.
@@ -789,6 +877,337 @@ Json cmd_auth_list(Context& ctx, const Args& args) {
 }
 
 // ---------------------------------------------------------------------------
+// Commands: cross-session authorization (M1)
+// ---------------------------------------------------------------------------
+
+Json cmd_auth_grant(Context& ctx, const Args& args) {
+  const std::string grantee = require_option(args, "to");
+  if (grantee == ctx.session) {
+    fail(ErrorCode::InvalidArgument, "Cannot grant access to the same session",
+         {{"session", grantee}});
+  }
+
+  const bool all = args.flag("all");
+  std::string vm_id = args.get("vm");
+  if (all && !vm_id.empty()) {
+    fail(ErrorCode::InvalidArgument, "Use either --vm <id> or --all, not both", {{"option", "vm"}});
+  }
+  if (!all && vm_id.empty()) {
+    fail(ErrorCode::InvalidArgument, "Pass --vm <id> (one VM) or --all (every VM of this session)",
+         {{"hint", "vmbridge auth grant --to <session> --vm <id> --yes"}});
+  }
+
+  if (!vm_id.empty()) {
+    VmRecord vm;
+    if (!ctx.store->vm_get(vm_id, &vm)) {
+      fail(ErrorCode::NotFound, "VM not found: " + vm_id, {{"vm_id", vm_id}});
+    }
+    if (vm.owner_session != ctx.session) {
+      fail(ErrorCode::NoGrant, "Only the owner session can grant access to a VM",
+           {{"vm_id", vm_id}, {"owner_session", vm.owner_session}});
+    }
+  }
+
+  std::string until;
+  if (const auto raw = args.maybe("until"); raw && !raw->empty()) {
+    const auto instant = text::parse_instant(*raw);
+    if (!instant.has_value()) {
+      fail(ErrorCode::InvalidArgument,
+           "--until must be an ISO-8601 UTC instant or a relative duration like +2h",
+           {{"option", "until"}, {"value", *raw}});
+    }
+    if (*instant <= now_seconds()) {
+      fail(ErrorCode::InvalidArgument, "--until must be in the future",
+           {{"option", "until"}, {"value", *raw}});
+    }
+    until = text::to_iso8601(*instant);
+  }
+
+  // A grant widens visibility across sessions, which is exactly the kind of
+  // decision a human should confirm. `--yes` is the explicit non-interactive path.
+  if (!args.flag("yes")) {
+    if (!stdin_is_console()) {
+      fail(ErrorCode::InvalidArgument,
+           "Granting cross-session access needs confirmation: re-run with --yes",
+           {{"hint", "vmbridge auth grant --to " + grantee + " --vm " +
+                         (vm_id.empty() ? std::string("<id>") : vm_id) + " --yes"}});
+    }
+    const std::string question =
+        "Grant session '" + grantee + "' access to " +
+        (vm_id.empty() ? std::string("all VMs of this session") : "VM " + vm_id) +
+        (until.empty() ? std::string(" without expiry") : " until " + until) + "?";
+    if (!confirm_on_console(question)) {
+      fail(ErrorCode::ElevationDenied, "Grant cancelled by the user",
+           {{"grantee", grantee}, {"vm_id", vm_id}});
+    }
+  }
+
+  GrantRecord grant;
+  grant.id = text::new_id(12);
+  grant.owner_session = ctx.session;
+  grant.grantee_session = grantee;
+  grant.vm_id = vm_id;
+  grant.until = until;
+  grant.granted_by = ctx.session;
+  grant.note = args.get("note");
+  grant.created_at = ctx.store->now();
+  ctx.store->grant_insert(grant);
+
+  Json audited = Json::object();
+  audited["grant_id"] = grant.id;
+  audited["grantee_session"] = grantee;
+  audited["vm_id"] = vm_id;
+  audited["until"] = until.empty() ? Json(nullptr) : Json(until);
+  ctx.store->audit_add(ctx.session, vm_id, "auth.grant", args.get("purpose"), audited,
+                       Json{{"created", true}}, Json{{"required", "none"}});
+
+  Json out = grant_record_to_json(grant);
+  out["scope"] = vm_id.empty() ? "all" : "vm";
+  return out;
+}
+
+Json cmd_auth_revoke(Context& ctx, const Args& args) {
+  const std::string grant_id = args.get("id");
+  const std::string grantee = args.get("session");
+  const std::string vm_filter = args.get("vm");
+
+  Json revoked = Json::array();
+  for (const auto& grant : ctx.store->grant_list("")) {
+    // Only the grant's owner may revoke it, unless a human at the console asks.
+    if (!ctx.user_context && grant.owner_session != ctx.session) continue;
+    if (!grant_id.empty() && grant.id != grant_id) continue;
+    if (grant_id.empty()) {
+      if (!grantee.empty() && grant.grantee_session != grantee) continue;
+      if (!vm_filter.empty() && grant.vm_id != vm_filter) continue;
+      if (grantee.empty() && vm_filter.empty()) continue;  // refuse "revoke everything"
+    }
+    if (ctx.store->grant_revoke(grant.id)) revoked.push_back(grant.id);
+  }
+
+  if (revoked.empty()) {
+    fail(ErrorCode::NotFound, "No matching grant to revoke",
+         {{"id", grant_id}, {"session", grantee}, {"vm", vm_filter}});
+  }
+
+  Json audited = Json::object();
+  audited["revoked"] = revoked;
+  ctx.store->audit_add(ctx.session, vm_filter, "auth.revoke", args.get("purpose"), audited,
+                       Json{{"count", revoked.size()}}, Json{{"required", "none"}});
+
+  Json out = Json::object();
+  out["revoked"] = std::move(revoked);
+  out["count"] = static_cast<int>(out["revoked"].size());
+  return out;
+}
+
+Json cmd_auth_requests(Context& ctx) {
+  Json out = Json::object();
+  out["requests"] = Json::array();
+  out["session"] = ctx.session;
+  out["note"] =
+      "Cross-session access requests are raised by the DSH confirmation card (milestone M5). "
+      "From the CLI, grant directly with `vmbridge auth grant --to <session> --vm <id> --yes`.";
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Commands: sandbox janitor (M1)
+// ---------------------------------------------------------------------------
+
+Json cmd_janitor(Context& ctx, const Args& args) {
+  const bool dry_run = args.flag("dry-run");
+
+  if (args.flag("daemon")) {
+    const int interval = std::max(1, args.get_int("interval-seconds", 60));
+    // Daemon mode is a long-running NDJSON stream: one envelope per sweep.
+    for (;;) {
+      const SweepOutcome outcome = sweep_expired(ctx, dry_run);
+      print_json(ok_envelope(outcome.to_json()), false);
+      std::this_thread::sleep_for(std::chrono::seconds(interval));
+    }
+  }
+
+  const SweepOutcome outcome = sweep_expired(ctx, dry_run);
+  Json out = outcome.to_json();
+  out["dry_run"] = dry_run;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Commands: elevation (M1)
+// ---------------------------------------------------------------------------
+
+Json cmd_privilege_elevate(Context& ctx, const Args& args) {
+  const std::string mode = args.get("mode", "uac-self");
+  const std::string ref = require_option(args, "op-ref");
+
+  if (mode == "delegate") {
+    not_implemented("privilege elevate --mode delegate", "M5");
+  }
+  if (mode != "uac-self") {
+    fail(ErrorCode::InvalidArgument,
+         "--mode must be uac-self (single UAC prompt) or delegate (DSH plugin only)",
+         {{"mode", mode}});
+  }
+
+  std::string session;
+  std::string op;
+  Json payload;
+  if (!ctx.store->privilege_request_get(ref, &session, &op, &payload)) {
+    fail(ErrorCode::NotFound, "Unknown or already consumed operation reference: " + ref,
+         {{"op_ref", ref},
+          {"hint", "op_ref values are one-shot; retry the original command to get a new one"}});
+  }
+
+  const std::vector<std::string> stored = payload.value("argv", std::vector<std::string>{});
+  if (stored.empty()) {
+    fail(ErrorCode::Internal, "Stored elevation request has no command line",
+         {{"op_ref", ref}});
+  }
+
+  const std::string result_path =
+      path_to_utf8(std::filesystem::temp_directory_path() /
+                   ("vmbridge-elevated-" + text::new_id(8) + ".json"));
+
+  std::vector<std::string> argv = stored;
+  // Elevation goes through the shell/AppInfo service, which builds a fresh
+  // environment. Pass the state directory and session explicitly so the elevated
+  // child can never land in a different store than the caller.
+  const auto has_option = [](const std::vector<std::string>& tokens,
+                             const std::string& name) {
+    const std::string flag = "--" + name;
+    for (const auto& token : tokens) {
+      if (token == flag || text::starts_with(token, flag + "=")) return true;
+    }
+    return false;
+  };
+  if (!has_option(argv, "config-dir")) {
+    argv.push_back("--config-dir");
+    argv.push_back(path_to_utf8(ctx.paths.config_dir));
+  }
+  if (!has_option(argv, "session")) {
+    argv.push_back("--session");
+    argv.push_back(ctx.session);
+  }
+  argv.push_back("--result-file");
+  argv.push_back(result_path);
+  argv.push_back("--privilege-elevated");
+
+  const std::string exe = payload.value("exe", current_executable_path());
+  const std::string parameters = join_arguments(argv);
+  const int timeout_ms = std::max(5, args.get_int("timeout-seconds", 120)) * 1000;
+
+  const ElevationRun run =
+      run_elevated(exe, parameters, path_to_utf8(ctx.paths.exe_dir), timeout_ms);
+  ctx.store->privilege_request_remove(ref);
+
+  if (!run.launched) {
+    std::error_code ignored;
+    std::filesystem::remove(path_from_utf8(result_path), ignored);
+    if (run.cancelled) {
+      fail(ErrorCode::ElevationDenied, "The elevation prompt was declined",
+           {{"op_ref", ref}, {"mode", mode}, {"op", op}});
+    }
+    fail(ErrorCode::ElevationFailed,
+         "Could not start the elevated process (Win32 error " +
+             std::to_string(run.last_error) + ")",
+         {{"op_ref", ref}, {"last_error", run.last_error}});
+  }
+  if (run.timed_out) {
+    std::error_code ignored;
+    std::filesystem::remove(path_from_utf8(result_path), ignored);
+    fail(ErrorCode::ElevationFailed, "The elevated operation timed out",
+         {{"op_ref", ref}, {"timeout_seconds", timeout_ms / 1000}});
+  }
+
+  const Json child = read_json_file(result_path);
+  std::error_code ignored;
+  std::filesystem::remove(path_from_utf8(result_path), ignored);
+
+  if (child.is_null() || !child.is_object()) {
+    fail(ErrorCode::ElevationFailed,
+         "The elevated process exited without a result (exit code " +
+             std::to_string(run.exit_code) + ")",
+         {{"op_ref", ref}, {"exit_code", run.exit_code}});
+  }
+
+  if (!child.value("ok", false)) {
+    const Json child_error = child.value("error", Json::object());
+    const std::string code = child_error.value("code", std::string("INTERNAL"));
+    const std::string message =
+        child_error.value("message", std::string("elevated operation failed"));
+    const ErrorCode mapped = error_code_from_name(code).value_or(ErrorCode::ElevationFailed);
+    Json extra = child_error;
+    extra["op_ref"] = ref;
+    extra["elevated"] = true;
+    fail(mapped, message + " (after elevation)", extra);
+  }
+
+  Json audited = Json::object();
+  audited["op_ref"] = ref;
+  audited["mode"] = mode;
+  audited["op"] = op;
+  audited["exit_code"] = run.exit_code;
+  ctx.store->audit_add(ctx.session, "", "privilege.elevate", args.get("purpose"), audited,
+                       Json{{"ok", true}},
+                       Json{{"required", "admin"}, {"elevated", true}, {"mode", mode}});
+
+  Json out = Json::object();
+  out["elevated"] = true;
+  out["op_ref"] = ref;
+  out["mode"] = mode;
+  out["op"] = op;
+  out["result"] = child.value("data", Json::object());
+  return out;
+}
+
+Json cmd_privilege_grant_group(Context& ctx, const Args& args) {
+  const std::string group_name = args.get("group", "Hyper-V Administrators");
+  const std::string user = ctx.token.user.empty() ? std::string(".") : ctx.token.user;
+
+  Json out = Json::object();
+  out["group"] = group_name;
+  out["user"] = user;
+
+  if (args.flag("dry-run")) {
+    out["dry_run"] = true;
+    out["applied"] = false;
+    out["command"] =
+        "net localgroup \"" + group_name + "\" \"" + user + "\" /add";
+    out["note"] = "Run without --dry-run to apply; needs an elevated token.";
+    return out;
+  }
+
+  const PrivilegeLevel required = PrivilegeLevel::Admin;
+  enforce_privilege(required, ctx.token, "privilege.grant-group",
+                    "changing local group membership requires an elevated token",
+                    elevation_options(required, ctx.token, ctx.dsh_mode));
+
+  const std::string command =
+      "net localgroup " + quote_argument(group_name) + " " + quote_argument(user) + " /add";
+  const ProcessResult process = run_process(command, "", {}, 30000);
+
+  out["applied"] = process.launched && process.exit_code == 0;
+  out["exit_code"] = process.exit_code;
+  out["stdout"] = text::from_ansi(process.stdout_text);
+  out["stderr"] = text::from_ansi(process.stderr_text);
+  out["note"] =
+      "Log off and back on (or restart) so the new group membership applies to new tokens.";
+  if (!process.launched) {
+    out["last_error"] = process.last_error;
+  }
+
+  Json audited = Json::object();
+  audited["group"] = group_name;
+  audited["user"] = user;
+  audited["applied"] = out["applied"];
+  ctx.store->audit_add(ctx.session, "", "privilege.grant-group", args.get("purpose"), audited,
+                       Json{{"applied", out["applied"]}},
+                       Json{{"required", "admin"}, {"elevated", ctx.token.is_admin}});
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Help
 // ---------------------------------------------------------------------------
 
@@ -846,18 +1265,22 @@ Json cmd_help(const Args& args) {
 
 int run(const std::vector<std::string>& tokens) {
   bool pretty = false;
+  std::string result_file;
+  std::string op_name;
+  std::unique_ptr<Context> ctx;
+  Json envelope = Json::object();
+  int exit_code = 0;
+
   try {
     const Args args = Args::parse(tokens, 0, common_switch_names());
     pretty = args.flag("pretty");
+    result_file = args.get("result-file");
 
     // Resolve language and initialize localization before any message is built.
     std::string lang = args.get("lang");
     if (lang.empty()) {
-      const std::string from_env = [] {
-        const char* value = std::getenv("VMBRIDGE_LANG");
-        return value == nullptr ? std::string() : std::string(value);
-      }();
-      lang = from_env.empty() ? "en" : from_env;
+      const char* from_env = std::getenv("VMBRIDGE_LANG");
+      lang = (from_env != nullptr && *from_env != '\0') ? from_env : "en";
     }
     const Paths probe_paths = Paths::resolve(args.get("config-dir"));
     I18n::instance().load(probe_paths.i18n_dir, lang);
@@ -865,157 +1288,184 @@ int run(const std::vector<std::string>& tokens) {
     const auto& positionals = args.positionals();
 
     if (args.flag("version")) {
-      print_json(ok_envelope(cmd_version()), pretty);
-      return 0;
-    }
-    if (args.flag("help") || positionals.empty()) {
-      print_json(ok_envelope(cmd_help(args)), pretty);
-      return 0;
-    }
-
-    const std::string group = positionals[0];
-    const std::string verb = positionals.size() > 1 ? positionals[1] : std::string();
-
-    Context ctx;
-    ctx.paths = probe_paths;
-    ctx.paths.ensure_directories();
-    ctx.store = std::make_unique<Store>(ctx.paths.state_db);
-    ctx.registry = std::make_unique<BackendRegistry>(&ctx.paths, ctx.store.get());
-    ctx.session = resolve_session_id(args);
-    {
-      const char* env_session = std::getenv("VMBRIDGE_SESSION");
-      ctx.explicit_session =
-          args.has("session") || (env_session != nullptr && *env_session != '\0');
-    }
-    {
-      const char* env_dsh = std::getenv("VMBRIDGE_DSH");
-      ctx.dsh_mode = env_dsh != nullptr && std::string(env_dsh) == "1";
-    }
-    ctx.user_context = !ctx.explicit_session && !ctx.dsh_mode;
-    ctx.token = current_token();
-
-    // `vm start <id>`: lift one positional id into the uniform option space so
-    // command handlers only ever read options.
-    Args effective = args;
-    if (positionals.size() > 2 && !effective.has("id")) {
-      effective.set_option("id", positionals[2]);
-    }
-
-    Json data = Json::object();
-
-    auto need_verb = [&](const char* what) -> const std::string& {
-      if (verb.empty()) {
-        fail(ErrorCode::InvalidArgument, std::string("Missing subcommand for '") + what + "'",
-             {{"group", what}});
-      }
-      return verb;
-    };
-
-    if (group == "version") {
-      data = cmd_version();
-    } else if (group == "status") {
-      data = cmd_status(ctx);
-    } else if (group == "help") {
-      data = cmd_help(effective);
-    } else if (group == "setup") {
-      data = cmd_setup(ctx, effective);
-    } else if (group == "backend") {
-      const std::string& sub = need_verb("backend");
-      if (sub == "list") {
-        data = cmd_backend_list(ctx, effective);
-      } else if (sub == "status") {
-        data = cmd_backend_status(ctx, effective);
-      } else if (sub == "test") {
-        data = cmd_backend_test(ctx, effective);
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown backend subcommand: " + sub,
-             {{"verb", sub}});
-      }
-    } else if (group == "privilege") {
-      const std::string& sub = need_verb("privilege");
-      if (sub == "status") {
-        data = cmd_privilege_status(ctx);
-      } else if (sub == "elevate") {
-        not_implemented("privilege elevate", "M1");
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown privilege subcommand: " + sub,
-             {{"verb", sub}});
-      }
-    } else if (group == "vm") {
-      const std::string& sub = need_verb("vm");
-      if (sub == "create") {
-        data = cmd_vm_create(ctx, effective);
-      } else if (sub == "list") {
-        data = cmd_vm_list(ctx, effective);
-      } else if (sub == "get") {
-        data = cmd_vm_get(ctx, effective);
-      } else if (sub == "start" || sub == "stop" || sub == "shutdown" || sub == "pause" ||
-                 sub == "resume") {
-        data = cmd_vm_power(ctx, effective, sub);
-      } else if (sub == "delete") {
-        data = cmd_vm_delete(ctx, effective);
-      } else if (sub == "configure") {
-        data = cmd_vm_configure(ctx, effective);
-      } else if (sub == "state") {
-        data = cmd_vm_state(ctx, effective);
-      } else if (sub == "snapshot") {
-        not_implemented("vm snapshot", "M2");
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown vm subcommand: " + sub, {{"verb", sub}});
-      }
-    } else if (group == "preset") {
-      const std::string& sub = need_verb("preset");
-      if (sub == "list") {
-        data = cmd_preset_list(ctx, effective);
-      } else if (sub == "get") {
-        data = cmd_preset_get(ctx, effective);
-      } else if (sub == "register" || sub == "import" || sub == "remove") {
-        not_implemented("preset " + sub, "M2");
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown preset subcommand: " + sub,
-             {{"verb", sub}});
-      }
-    } else if (group == "auth") {
-      const std::string& sub = need_verb("auth");
-      if (sub == "list") {
-        data = cmd_auth_list(ctx, effective);
-      } else if (sub == "grant" || sub == "revoke" || sub == "requests") {
-        not_implemented("auth " + sub, "M1");
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown auth subcommand: " + sub, {{"verb", sub}});
-      }
-    } else if (group == "audit") {
-      const std::string& sub = need_verb("audit");
-      if (sub == "list") {
-        data = cmd_audit_list(ctx, effective);
-      } else {
-        fail(ErrorCode::InvalidArgument, "Unknown audit subcommand: " + sub, {{"verb", sub}});
-      }
-    } else if (group == "screen" || group == "input" || group == "connect") {
-      not_implemented(group, "M3");
-    } else if (group == "mcp") {
-      not_implemented("mcp", "M4");
-    } else if (group == "janitor") {
-      not_implemented("janitor", "M1");
+      envelope = ok_envelope(cmd_version());
+    } else if (args.flag("help") || positionals.empty()) {
+      envelope = ok_envelope(cmd_help(args));
     } else {
-      fail(ErrorCode::InvalidArgument, "Unknown command group: " + group,
-           {{"group", group}, {"hint", "run `vmbridge help`"}});
-    }
+      const std::string group = positionals[0];
+      const std::string verb = positionals.size() > 1 ? positionals[1] : std::string();
+      op_name = verb.empty() ? group : group + "." + verb;
 
-    print_json(ok_envelope(std::move(data)), pretty);
-    return 0;
+      ctx = std::make_unique<Context>();
+      ctx->paths = probe_paths;
+      ctx->paths.ensure_directories();
+      ctx->store = std::make_unique<Store>(ctx->paths.state_db);
+      ctx->registry = std::make_unique<BackendRegistry>(&ctx->paths, ctx->store.get());
+      ctx->session = resolve_session_id(args);
+      {
+        const char* env_session = std::getenv("VMBRIDGE_SESSION");
+        ctx->explicit_session =
+            args.has("session") || (env_session != nullptr && *env_session != '\0');
+      }
+      {
+        const char* env_dsh = std::getenv("VMBRIDGE_DSH");
+        ctx->dsh_mode = env_dsh != nullptr && std::string(env_dsh) == "1";
+      }
+      ctx->user_context = !ctx->explicit_session && !ctx->dsh_mode;
+      // The elevated child of `privilege elevate` must observe the real token,
+      // never a simulated one inherited from the launcher's environment.
+      if (args.flag("privilege-elevated")) set_fake_token_suppressed(true);
+      ctx->token = current_token();
+
+      // `vm start <id>`: lift one positional id into the uniform option space so
+      // command handlers only ever read options.
+      Args effective = args;
+      if (positionals.size() > 2 && !effective.has("id")) {
+        effective.set_option("id", positionals[2]);
+      }
+
+      // Lazy expiry sweep: sandboxes are disposable by contract, so a VM command
+      // cleans up anything already past its deadline before it runs.
+      if (group == "vm" && !args.flag("no-wipe")) {
+        try {
+          sweep_expired(*ctx, false);
+        } catch (const Error&) {
+          // Cleanup must never block the requested command.
+        }
+      }
+
+      Json data = Json::object();
+
+      auto need_verb = [&](const char* what) -> const std::string& {
+        if (verb.empty()) {
+          fail(ErrorCode::InvalidArgument,
+               std::string("Missing subcommand for '") + what + "'", {{"group", what}});
+        }
+        return verb;
+      };
+
+      if (group == "version") {
+        data = cmd_version();
+      } else if (group == "status") {
+        data = cmd_status(*ctx);
+      } else if (group == "help") {
+        data = cmd_help(effective);
+      } else if (group == "setup") {
+        data = cmd_setup(*ctx, effective);
+      } else if (group == "backend") {
+        const std::string& sub = need_verb("backend");
+        if (sub == "list") {
+          data = cmd_backend_list(*ctx, effective);
+        } else if (sub == "status") {
+          data = cmd_backend_status(*ctx, effective);
+        } else if (sub == "test") {
+          data = cmd_backend_test(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown backend subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "privilege") {
+        const std::string& sub = need_verb("privilege");
+        if (sub == "status") {
+          data = cmd_privilege_status(*ctx);
+        } else if (sub == "elevate") {
+          data = cmd_privilege_elevate(*ctx, effective);
+        } else if (sub == "grant-group") {
+          data = cmd_privilege_grant_group(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown privilege subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "vm") {
+        const std::string& sub = need_verb("vm");
+        if (sub == "create") {
+          data = cmd_vm_create(*ctx, effective);
+        } else if (sub == "list") {
+          data = cmd_vm_list(*ctx, effective);
+        } else if (sub == "get") {
+          data = cmd_vm_get(*ctx, effective);
+        } else if (sub == "start" || sub == "stop" || sub == "shutdown" || sub == "pause" ||
+                   sub == "resume") {
+          data = cmd_vm_power(*ctx, effective, sub);
+        } else if (sub == "delete") {
+          data = cmd_vm_delete(*ctx, effective);
+        } else if (sub == "configure") {
+          data = cmd_vm_configure(*ctx, effective);
+        } else if (sub == "state") {
+          data = cmd_vm_state(*ctx, effective);
+        } else if (sub == "snapshot") {
+          not_implemented("vm snapshot", "M2");
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown vm subcommand: " + sub, {{"verb", sub}});
+        }
+      } else if (group == "preset") {
+        const std::string& sub = need_verb("preset");
+        if (sub == "list") {
+          data = cmd_preset_list(*ctx, effective);
+        } else if (sub == "get") {
+          data = cmd_preset_get(*ctx, effective);
+        } else if (sub == "register" || sub == "import" || sub == "remove") {
+          not_implemented("preset " + sub, "M2");
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown preset subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "auth") {
+        const std::string& sub = need_verb("auth");
+        if (sub == "list") {
+          data = cmd_auth_list(*ctx, effective);
+        } else if (sub == "grant") {
+          data = cmd_auth_grant(*ctx, effective);
+        } else if (sub == "revoke") {
+          data = cmd_auth_revoke(*ctx, effective);
+        } else if (sub == "requests") {
+          data = cmd_auth_requests(*ctx);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown auth subcommand: " + sub, {{"verb", sub}});
+        }
+      } else if (group == "audit") {
+        const std::string& sub = need_verb("audit");
+        if (sub == "list") {
+          data = cmd_audit_list(*ctx, effective);
+        } else {
+          fail(ErrorCode::InvalidArgument, "Unknown audit subcommand: " + sub,
+               {{"verb", sub}});
+        }
+      } else if (group == "janitor") {
+        data = cmd_janitor(*ctx, effective);
+      } else if (group == "screen" || group == "input" || group == "connect") {
+        not_implemented(group, "M3");
+      } else if (group == "mcp") {
+        not_implemented("mcp", "M4");
+      } else {
+        fail(ErrorCode::InvalidArgument, "Unknown command group: " + group,
+             {{"group", group}, {"hint", "run `vmbridge help`"}});
+      }
+
+      envelope = ok_envelope(std::move(data));
+    }
   } catch (const Error& error) {
-    print_json(error_envelope(error), pretty);
-    return 1;
+    exit_code = 1;
+    envelope = error_envelope(error);
+    if (error.code() == ErrorCode::PermissionInsufficient && ctx != nullptr) {
+      try {
+        attach_pending_request(*ctx, tokens, op_name, envelope, error);
+      } catch (const Error&) {
+        // Never mask the original permission error.
+      }
+    }
   } catch (const std::exception& error) {
-    const Error internal(ErrorCode::Internal, error.what());
-    print_json(error_envelope(internal), pretty);
-    return 1;
+    exit_code = 1;
+    envelope = error_envelope(Error(ErrorCode::Internal, error.what()));
   } catch (...) {
-    const Error internal(ErrorCode::Internal, "unknown failure");
-    print_json(error_envelope(internal), pretty);
-    return 1;
+    exit_code = 1;
+    envelope = error_envelope(Error(ErrorCode::Internal, "unknown failure"));
   }
+
+  const std::string rendered = pretty ? envelope.dump(2) : envelope.dump();
+  std::cout << rendered << std::endl;
+  if (!result_file.empty()) write_text_file(result_file, rendered);
+  return exit_code;
 }
 
 }  // namespace vmb

@@ -12,8 +12,8 @@ plan; this file documents how to build, run and test what exists today.
 | Milestone | Scope | State |
 |---|---|---|
 | M0 | skeleton, CLI dispatch, JSON/error contract, SQLite store, mock backend, token probe + privilege gate, tests | **done** |
-| M1 | grants, sandbox janitor, `privilege elevate` (uac-self) | next |
-| M2 | preset disks, read-only enforcement, differencing clones | planned |
+| M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
+| M2 | preset disks, read-only enforcement, differencing clones | next |
 | M3 | screen capture and input injection (RFB) | planned |
 | M4 | `vmbridge mcp` stdio server | planned |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | planned |
@@ -57,7 +57,7 @@ ctest --test-dir build --output-on-failure
 vmbridge version | help | status
 vmbridge setup --backend <id> [--sandbox-only] [--endpoint <url>] [--max-ttl-hours <n>]
 vmbridge backend list|status|test [--backend <id>] [--available-only]
-vmbridge privilege status
+vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group [--dry-run]
 vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <iso|+2h>]
                      [--preset ns:name] [--cpu N] [--mem MB] [--disk GB] [--iso <p>]
                      [--net nat|none] [--tag <t>]... [--backend <id>] [--start]
@@ -66,11 +66,15 @@ vmbridge vm list [--owner mine|all|<session>] [--state <s>] [--disposition <d>]
 vmbridge vm get|state|configure|delete <id>     # id may also be passed as --id
 vmbridge vm start|stop|shutdown|pause|resume <id>
 vmbridge preset list|get ...
-vmbridge auth list [--owner <session>]
+vmbridge auth grant --to <session> (--vm <id> | --all) [--until <iso|+2h>] [--yes] [--note <t>]
+vmbridge auth revoke [--id <id>] [--session <grantee>] [--vm <id>]
+vmbridge auth list|requests
 vmbridge audit list [--session <s>] [--vm <id>] [--limit N]
+vmbridge janitor [--dry-run] [--daemon --interval-seconds <n>]
 ```
 
-Global options: `--session`, `--config-dir`, `--lang`, `--purpose`, `--pretty`.
+Global options: `--session`, `--config-dir`, `--lang`, `--purpose`, `--pretty`,
+`--no-wipe` (skip the lazy expiry sweep for one call).
 
 Output is always one JSON envelope: `{"ok":true,"data":...}` with exit code 0, or
 `{"ok":false,"error":{"code":"...","message":"...",...}}` with exit code 1. Error
@@ -95,6 +99,63 @@ images\mock\      mock backend records (one JSON file per VM)
   other sessions stay hidden (`hidden_unauthorized` in the payload) unless a grant
   exists or the caller is a human at the console.
 * Touching a foreign VM without a grant fails with `NO_GRANT` and an owner hint.
+
+### Granting access (M1)
+
+A grant is owned by the VM's session and is the only way another session may
+reach it:
+
+```powershell
+vmbridge auth grant --to guest-session --vm 4f2a... --until +2h --yes
+vmbridge auth revoke --id <grant-id>
+```
+
+* `--vm <id>` covers one VM, `--all` covers every VM the owner session creates
+  (now and later).
+* Without `--yes` the command asks on the console; non-interactive input is
+  refused rather than silently granting.
+* `--until` accepts an ISO-8601 UTC instant or a relative duration; expired grants
+  stop working immediately and are purged by the janitor.
+
+## Sandbox expiry (M1)
+
+Sandboxes are disposable by contract:
+
+* Every `vm` command first sweeps expired sandboxes (`--no-wipe` skips it once).
+* `vmbridge janitor` runs the sweep explicitly; `--dry-run` reports only;
+  `--daemon` streams one NDJSON envelope per sweep.
+* The sweep covers all owners, because expiry cleanup is a system duty. It stops
+  the VM, destroys the backend object, deletes the record and writes a
+  `sandbox.expire` audit entry.
+* Expired grants are purged in the same pass.
+
+## Privilege elevation (M1)
+
+A refusal carries a one-shot `op_ref`:
+
+```json
+{"ok":false,"error":{"code":"PERMISSION_INSUFFICIENT", ...,
+  "op_ref":"62504111b8",
+  "elevate_command":"vmbridge privilege elevate --mode uac-self --op-ref 62504111b8"}}
+```
+
+`vmbridge privilege elevate --mode uac-self --op-ref <ref>` replays **exactly that
+command** through a UAC prompt (`ShellExecuteEx` + `runas`), waits for it, and
+returns the child's result under `data.result`. Properties:
+
+* The stored command line is replayed verbatim; the reference cannot select an
+  arbitrary command.
+* `--config-dir` and `--session` are injected explicitly, because an elevated
+  child receives a fresh environment and must not land in another store.
+* References are one-shot and expire after 24 hours.
+* `--mode delegate` (route through the DSH execution-privilege channel) is
+  deliberately reserved for milestone M5 and returns `NOT_IMPLEMENTED`.
+* `vmbridge privilege grant-group` is the one-time alternative: it adds the user
+  to `Hyper-V Administrators` so later operations need no prompt. `--dry-run`
+  prints the exact `net localgroup` command without running it.
+
+Internal switches used by that launcher (`--result-file`, `--privilege-elevated`)
+are not part of the user-facing surface.
 
 ## Privilege gate
 

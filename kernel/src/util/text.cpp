@@ -129,6 +129,47 @@ void civil_from_days(std::int64_t z, int* y, unsigned* m, unsigned* d) {
 
 }  // namespace
 
+bool is_valid_utf8(const std::string& text) {
+  std::size_t i = 0;
+  const std::size_t n = text.size();
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    std::size_t extra = 0;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    } else if ((c & 0xE0) == 0xC0) {
+      if (c < 0xC2) return false;
+      extra = 1;
+    } else if ((c & 0xF0) == 0xE0) {
+      extra = 2;
+    } else if ((c & 0xF8) == 0xF0) {
+      if (c > 0xF4) return false;
+      extra = 3;
+    } else {
+      return false;
+    }
+    for (std::size_t k = 1; k <= extra; ++k) {
+      if (i + k >= n) return false;
+      if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
+    }
+    i += extra + 1;
+  }
+  return true;
+}
+
+std::string from_ansi(const std::string& bytes) {
+  if (bytes.empty() || is_valid_utf8(bytes)) return bytes;
+  const int needed = ::MultiByteToWideChar(CP_ACP, 0, bytes.data(),
+                                           static_cast<int>(bytes.size()), nullptr, 0);
+  if (needed <= 0) return bytes;
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  ::MultiByteToWideChar(CP_ACP, 0, bytes.data(), static_cast<int>(bytes.size()),
+                        wide.data(), needed);
+  const std::string utf8 = to_utf8(wide);
+  return utf8.empty() ? bytes : utf8;
+}
+
 std::string to_iso8601(std::int64_t unix_seconds) {
   int y = 0;
   unsigned mo = 0, da = 0;

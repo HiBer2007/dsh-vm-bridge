@@ -142,6 +142,17 @@ class Store {
   std::vector<AuditRecord> audit_list(const std::string& session, const std::string& vm_id,
                                       int limit) const;
 
+  // -- pending elevation requests ------------------------------------------
+  // Recorded when a command is refused with PERMISSION_INSUFFICIENT so that
+  // `privilege elevate --op-ref <ref>` can replay exactly that operation under
+  // an elevated token. One-shot: consumed by the elevate call.
+  void privilege_request_add(const std::string& ref, const std::string& session,
+                             const std::string& op, const Json& payload);
+  bool privilege_request_get(const std::string& ref, std::string* session, std::string* op,
+                             Json* payload) const;
+  bool privilege_request_remove(const std::string& ref);
+  int privilege_request_purge(int max_age_seconds);
+
   // -- helpers -------------------------------------------------------------
   std::string now() const;
   Db& db() { return db_; }

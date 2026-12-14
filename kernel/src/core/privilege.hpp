@@ -52,4 +52,9 @@ void enforce_privilege(PrivilegeLevel need, const TokenInfo& token, const std::s
 
 Json elevation_options_to_json(const std::vector<ElevationOption>& options);
 
+// Test hook. When suppressed, VMBRIDGE_FAKE_TOKEN is ignored. The `privilege
+// elevate` launcher sets this for the elevated child so a simulated non-admin
+// parent cannot make the genuinely elevated child simulate itself as non-admin.
+void set_fake_token_suppressed(bool suppressed);
+
 }  // namespace vmb

@@ -24,6 +24,12 @@ std::string replace_all(std::string input, std::string_view from, std::string_vi
 std::wstring to_wide(const std::string& utf8);
 std::string to_utf8(const std::wstring& wide);
 
+// Converts bytes produced by a legacy console program (system ANSI code page,
+// e.g. GBK output from `net localgroup`) into UTF-8. Returns the input when it
+// already is valid UTF-8.
+std::string from_ansi(const std::string& bytes);
+bool is_valid_utf8(const std::string& text);
+
 // ISO-8601 UTC timestamp with second precision, e.g. 2026-12-14T06:14:20Z.
 std::string now_iso8601();
 std::string to_iso8601(std::int64_t unix_seconds);

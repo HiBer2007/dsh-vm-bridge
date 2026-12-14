@@ -451,7 +451,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | 里程碑 | 状态 | 验证证据 |
 |---|---|---|
 | M0 | ✅ 2026-12-14 | 38 项 doctest 全绿 + 31 项 CLI 契约检查全绿（`ctest --test-dir kernel/build`，2/2 passed）；`version`/`backend list`/`privilege status` JSON 正确；mock `create→list→get→start→configure→delete` 往返；`PERMISSION_INSUFFICIENT` 全链路实测；非 ASCII 参数（中文 purpose）宽字符命令行往返实测 |
-| M1 | 进行中 | — |
+| M1 | ✅ 2026-12-14 | 47 项 doctest 全绿 + 49 项 CLI 契约检查全绿（ctest 2/2）；跨会话授权 grant/revoke/过期/仅属主可授；沙箱 janitor（dry-run/幂等/跨属主/惰性清扫/过期授权清理）；**真实 UAC 自提权往返**：模拟非管理员 → `PERMISSION_INSUFFICIENT` + `op_ref` → `privilege elevate --mode uac-self` → 提升后的子进程在仍要求 admin 的 mock 上成功建机（证明子进程真有管理员令牌），op_ref 一次性 |
 | M2–M8 | 未开始 | — |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。

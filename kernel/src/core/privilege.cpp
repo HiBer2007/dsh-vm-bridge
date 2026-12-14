@@ -18,6 +18,10 @@ const char* privilege_name(PrivilegeLevel level) noexcept {
 }
 
 namespace {
+bool g_fake_token_suppressed = false;
+}  // namespace
+
+namespace {
 std::string env_utf8(const wchar_t* name) {
   DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
   if (needed == 0) return {};
@@ -79,7 +83,7 @@ TokenInfo current_token() {
   // and the elevation round-trip on a developer session that is already
   // elevated. Never set by production code paths; documented in the README.
   const std::string fake = env_utf8(L"VMBRIDGE_FAKE_TOKEN");
-  if (fake == "none" || fake == "admin") {
+  if (!g_fake_token_suppressed && (fake == "none" || fake == "admin")) {
     info.is_admin = fake == "admin";
     info.in_admin_group = fake == "admin";
     info.elevation_type = fake == "admin" ? TokenElevationTypeFull
@@ -88,6 +92,8 @@ TokenInfo current_token() {
 
   return info;
 }
+
+void set_fake_token_suppressed(bool suppressed) { g_fake_token_suppressed = suppressed; }
 
 Json token_to_json(const TokenInfo& token) {
   Json out = Json::object();

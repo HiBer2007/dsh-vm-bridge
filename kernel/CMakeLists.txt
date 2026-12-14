@@ -44,9 +44,12 @@ set(VMB_SOURCES
   src/util/text.cpp
   src/util/args.cpp
   src/util/sqlite.cpp
+  src/util/process.cpp
   src/core/i18n.cpp
   src/core/paths.cpp
   src/core/privilege.cpp
+  src/core/elevation.cpp
+  src/core/janitor.cpp
   src/core/store.cpp
   src/core/session.cpp
   src/core/backends.cpp
@@ -91,6 +94,7 @@ add_executable(vmbridge_tests
   tests/test_text.cpp
   tests/test_store.cpp
   tests/test_privilege.cpp
+  tests/test_janitor.cpp
   tests/test_mock_backend.cpp)
 target_link_libraries(vmbridge_tests PRIVATE vmb_core)
 add_test(NAME unit COMMAND vmbridge_tests)
