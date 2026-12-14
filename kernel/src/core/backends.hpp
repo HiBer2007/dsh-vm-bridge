@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+// Copyright (C) 2026 HiBer2007
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/privilege.hpp"
+#include "util/json.hpp"
+
+namespace vmb {
+
+class Paths;
+class Store;
+
+enum class ScreenshotLevel { None = 0, Low = 1, Full = 2 };
+enum class InputLevel { None = 0, Full = 1 };
+
+const char* screenshot_level_name(ScreenshotLevel level) noexcept;
+const char* input_level_name(InputLevel level) noexcept;
+
+// Declared per backend so the API and the UI never promise what the platform
+// cannot do.
+struct Capabilities {
+  bool create = false;
+  bool configure = false;
+  bool snapshot = false;
+  bool remote_connect = false;
+  bool sandbox_disks = false;  // can clone a read-only preset into a writable child
+  ScreenshotLevel screenshot = ScreenshotLevel::None;
+  InputLevel input = InputLevel::None;
+  std::string preset_style = "none";  // vhdx-parent | qcow2-backing | diff-medium | linked-clone | mapped-dir | mock
+  Json extra = Json::object();
+};
+
+Json capabilities_to_json(const Capabilities& capabilities);
+
+struct VmSpec {
+  std::string name;
+  std::string preset_id;
+  std::string iso;
+  std::string net = "nat";
+  int cpu = 2;
+  int mem_mb = 2048;
+  int disk_gb = 40;
+  Json extra = Json::object();
+};
+
+struct VmRuntimeState {
+  std::string state;                 // off | running | paused | saved | unknown
+  Json detail = Json::object();
+};
+
+struct BackendEnv {
+  const Paths* paths = nullptr;
+  Store* store = nullptr;
+};
+
+// Backend contract. Every implementation owns one platform integration; the
+// kernel owns scoping, authorization, auditing and the unified JSON shape.
+class Backend {
+ public:
+  virtual ~Backend() = default;
+
+  virtual std::string id() const = 0;
+  virtual std::string display_key() const = 0;  // i18n key: backend.<id>
+  virtual std::vector<std::string> modes() const { return {"local"}; }
+
+  // Registry injects the environment after construction so availability probes
+  // can consult configuration (for example a configured PVE endpoint).
+  void bind(const BackendEnv& env) { env_ = env; }
+
+  // False until the platform integration lands (M7); the API reports it
+  // instead of pretending an unimplemented backend works.
+  virtual bool implemented() const { return false; }
+
+  // True when the required software is present on this host.
+  virtual bool available(std::string* reason) const {
+    if (reason != nullptr) *reason = "not implemented in this build";
+    return false;
+  }
+
+  virtual std::string version() const { return {}; }
+  virtual Capabilities capabilities() const { return {}; }
+
+  virtual PrivilegeLevel required_privilege(const std::string& op) const {
+    (void)op;
+    return PrivilegeLevel::None;
+  }
+  virtual std::string privilege_reason(const std::string& op) const {
+    (void)op;
+    return {};
+  }
+
+  virtual std::string create(const BackendEnv& env, const VmSpec& spec) = 0;
+  virtual void destroy(const BackendEnv& env, const std::string& ref) = 0;
+  virtual void power(const BackendEnv& env, const std::string& ref,
+                     const std::string& action) = 0;
+  virtual VmRuntimeState state(const BackendEnv& env, const std::string& ref) = 0;
+  virtual void configure(const BackendEnv& env, const std::string& ref,
+                         const Json& changes) = 0;
+
+  // Shared JSON description used by `backend list/status`.
+  Json describe(const BackendEnv& env) const;
+
+ protected:
+  BackendEnv env_;
+};
+
+class BackendRegistry {
+ public:
+  BackendRegistry(const Paths* paths, Store* store);
+
+  Backend* find(const std::string& id);
+  const Backend* find(const std::string& id) const;
+  std::vector<Backend*> all();
+  std::vector<const Backend*> all() const;
+
+  // The backend selected at install time (meta.active_backend), or the
+  // documented default when setup has not run yet.
+  Backend* active();
+
+  const BackendEnv& env() const { return env_; }
+
+ private:
+  BackendEnv env_;
+  std::vector<std::unique_ptr<Backend>> backends_;
+};
+
+// Factory used by the registry; implemented in backends/*.cpp.
+std::vector<std::unique_ptr<Backend>> create_backends();
+
+// Default backend id when nothing was configured (PLAN §5.8).
+constexpr const char* kDefaultBackend = "hyperv";
+
+}  // namespace vmb

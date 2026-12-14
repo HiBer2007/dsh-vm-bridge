@@ -1,0 +1,103 @@
+cmake_minimum_required(VERSION 3.24)
+project(vmbridge VERSION 0.1.0 LANGUAGES C CXX)
+
+# ---------------------------------------------------------------------------
+# Global settings
+# ---------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+if(MSVC)
+  add_compile_options(/W4 /utf-8 /permissive- /Zc:__cplusplus)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+else()
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+endif()
+
+# ---------------------------------------------------------------------------
+# Vendored SQLite (C)
+# ---------------------------------------------------------------------------
+add_library(vmb_sqlite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(vmb_sqlite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+target_compile_definitions(vmb_sqlite PRIVATE
+  SQLITE_THREADSAFE=1
+  SQLITE_DEFAULT_FOREIGN_KEYS=1
+  SQLITE_OMIT_LOAD_EXTENSION=1)
+if(MSVC)
+  target_compile_options(vmb_sqlite PRIVATE /w)
+else()
+  target_compile_options(vmb_sqlite PRIVATE -w)
+endif()
+
+# ---------------------------------------------------------------------------
+# Core library
+# ---------------------------------------------------------------------------
+set(VMB_SOURCES
+  src/util/error.cpp
+  src/util/text.cpp
+  src/util/args.cpp
+  src/util/sqlite.cpp
+  src/core/i18n.cpp
+  src/core/paths.cpp
+  src/core/privilege.cpp
+  src/core/store.cpp
+  src/core/session.cpp
+  src/core/backends.cpp
+  src/backends/probe_util.cpp
+  src/backends/mock.cpp
+  src/backends/probes.cpp
+  src/cli/dispatch.cpp
+)
+
+add_library(vmb_core STATIC ${VMB_SOURCES})
+target_include_directories(vmb_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/include)
+target_link_libraries(vmb_core PUBLIC vmb_sqlite)
+
+if(WIN32)
+  target_link_libraries(vmb_core PUBLIC
+    advapi32 ole32 oleaut32 uuid winhttp windowscodecs shell32 user32 shlwapi)
+endif()
+
+# ---------------------------------------------------------------------------
+# CLI executable
+# ---------------------------------------------------------------------------
+add_executable(vmbridge src/main.cpp)
+target_link_libraries(vmbridge PRIVATE vmb_core)
+
+# Ship i18n resources next to the executable.
+add_custom_command(TARGET vmbridge POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          ${CMAKE_CURRENT_SOURCE_DIR}/res
+          $<TARGET_FILE_DIR:vmbridge>/res
+  COMMENT "Copying i18n resources")
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+enable_testing()
+
+add_executable(vmbridge_tests
+  tests/test_main.cpp
+  tests/test_args.cpp
+  tests/test_text.cpp
+  tests/test_store.cpp
+  tests/test_privilege.cpp
+  tests/test_mock_backend.cpp)
+target_link_libraries(vmbridge_tests PRIVATE vmb_core)
+add_test(NAME unit COMMAND vmbridge_tests)
+
+if(WIN32)
+  add_test(NAME cli_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>)
+endif()

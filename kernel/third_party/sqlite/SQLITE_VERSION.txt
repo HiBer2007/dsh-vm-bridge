@@ -1,0 +1,4 @@
+SQLite amalgamation 3.55.0
+upstream: https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+sha3-256: d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+licence: Public Domain

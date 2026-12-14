@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+// Copyright (C) 2026 HiBer2007
+#include "core/backends.hpp"
+
+#include <algorithm>
+
+#include "core/i18n.hpp"
+#include "core/paths.hpp"
+#include "core/store.hpp"
+#include "util/error.hpp"
+#include "util/text.hpp"
+
+namespace vmb {
+
+const char* screenshot_level_name(ScreenshotLevel level) noexcept {
+  switch (level) {
+    case ScreenshotLevel::None: return "none";
+    case ScreenshotLevel::Low: return "low";
+    case ScreenshotLevel::Full: return "full";
+  }
+  return "none";
+}
+
+const char* input_level_name(InputLevel level) noexcept {
+  switch (level) {
+    case InputLevel::None: return "none";
+    case InputLevel::Full: return "full";
+  }
+  return "none";
+}
+
+Json capabilities_to_json(const Capabilities& capabilities) {
+  Json out = Json::object();
+  out["create"] = capabilities.create;
+  out["configure"] = capabilities.configure;
+  out["snapshot"] = capabilities.snapshot;
+  out["remote_connect"] = capabilities.remote_connect;
+  out["sandbox_disks"] = capabilities.sandbox_disks;
+  out["screenshot"] = screenshot_level_name(capabilities.screenshot);
+  out["input"] = input_level_name(capabilities.input);
+  out["preset_style"] = capabilities.preset_style;
+  if (!capabilities.extra.is_null()) out["extra"] = capabilities.extra;
+  return out;
+}
+
+Json Backend::describe(const BackendEnv& env) const {
+  Json out = Json::object();
+  out["id"] = id();
+  out["display_name"] = I18n::instance().t(std::string("backend.") + id(), id());
+  out["implemented"] = implemented();
+  out["modes"] = modes();
+
+  std::string reason;
+  const bool ready = available(&reason);
+  out["available"] = ready;
+  out["reason"] = reason;
+
+  const std::string version_text = version();
+  out["version"] = version_text.empty() ? Json(nullptr) : Json(version_text);
+  out["capabilities"] = capabilities_to_json(capabilities());
+
+  Json required = Json::object();
+  for (const char* op : {"create", "configure", "destroy", "start", "stop", "shutdown",
+                         "pause", "resume", "snapshot", "screenshot", "input", "connect"}) {
+    required[op] = privilege_name(required_privilege(op));
+  }
+  out["required_privilege"] = required;
+  (void)env;
+  return out;
+}
+
+BackendRegistry::BackendRegistry(const Paths* paths, Store* store) {
+  env_.paths = paths;
+  env_.store = store;
+  backends_ = create_backends();
+  for (auto& backend : backends_) backend->bind(env_);
+}
+
+Backend* BackendRegistry::find(const std::string& id) {
+  for (auto& backend : backends_) {
+    if (backend->id() == id) return backend.get();
+  }
+  return nullptr;
+}
+
+const Backend* BackendRegistry::find(const std::string& id) const {
+  for (const auto& backend : backends_) {
+    if (backend->id() == id) return backend.get();
+  }
+  return nullptr;
+}
+
+std::vector<Backend*> BackendRegistry::all() {
+  std::vector<Backend*> out;
+  out.reserve(backends_.size());
+  for (auto& backend : backends_) out.push_back(backend.get());
+  std::sort(out.begin(), out.end(),
+            [](const Backend* a, const Backend* b) { return a->id() < b->id(); });
+  return out;
+}
+
+std::vector<const Backend*> BackendRegistry::all() const {
+  std::vector<const Backend*> out;
+  out.reserve(backends_.size());
+  for (const auto& backend : backends_) out.push_back(backend.get());
+  std::sort(out.begin(), out.end(),
+            [](const Backend* a, const Backend* b) { return a->id() < b->id(); });
+  return out;
+}
+
+Backend* BackendRegistry::active() {
+  std::string wanted;
+  if (env_.store != nullptr) wanted = env_.store->meta_get("active_backend");
+  if (wanted.empty()) wanted = kDefaultBackend;
+  Backend* backend = find(wanted);
+  if (backend == nullptr) {
+    fail(ErrorCode::InvalidArgument, "Unknown active backend: " + wanted,
+         {{"backend", wanted}});
+  }
+  return backend;
+}
+
+}  // namespace vmb

@@ -445,3 +445,15 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 2. 按 §9 逐里程碑推进：每里程碑完成即验证（ctest/安装/inspect），验证不过不进入下一个。
 3. M5 起按 convention-dsh 安装验证插件；M6 后请用户目视确认 UI（无浏览器控制的既定边界）。
 4. 全部完成后交付：PLAN 勾销 + DETAIL.md + gh 仓库 + 遗留项清单。
+
+## 15. 实施进度（随里程碑更新）
+
+| 里程碑 | 状态 | 验证证据 |
+|---|---|---|
+| M0 | ✅ 2026-12-14 | 38 项 doctest 全绿 + 30 项 CLI 契约检查全绿（`ctest --test-dir kernel/build`，2/2 passed）；`version`/`backend list`/`privilege status` JSON 正确；mock `create→list→get→start→configure→delete` 往返；`PERMISSION_INSUFFICIENT` 全链路实测 |
+| M1 | 进行中 | — |
+| M2–M8 | 未开始 | — |
+
+**M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
+
+**M0 已落地的横切设计**（后续里程碑复用）：统一 JSON 信封与稳定错误码、`--session` 会话作用域与 `NO_GRANT`、权限预检 `PERMISSION_INSUFFICIENT`（含 uac-self/delegate/group 三种选项）、审计表 `privilege` 字段、i18n 资源加载与 `--lang`、backend 能力声明与 `implemented` 标志（未实现的后端诚实拒绝而非假装可用）、mock 后端作为 CI/开发基线。

@@ -1,0 +1,34 @@
+{
+  "app": {
+    "name": "vmbridge",
+    "description": "Unified virtual machine control kernel (CLI, MCP and DSH plugin share one API)."
+  },
+  "help": {
+    "usage": "vmbridge <group> <verb> [options]\n\nGroups:\n  version                      Print kernel version information\n  status                       Show session, token, active backend and counters\n  setup                        Choose the backend (default hyperv) and sandbox-only mode\n  backend list|status|test     Inspect backends and their capabilities\n  privilege status             Show token level and required privileges per backend\n  vm create|list|get|start|stop|shutdown|pause|resume|delete|configure|state\n  preset list|get              Query read-only preset disks\n  auth list                    List cross-session access grants\n  audit list                   Read the operation audit trail\n\nGlobal options:\n  --session <id>     Session scope (agents inject this; CLI defaults to local-cli)\n  --config-dir <p>   Override the state directory\n  --lang <code>      Localized messages (en, zh-CN)\n  --purpose <text>   Short human description recorded in the audit trail\n  --pretty           Pretty-print JSON output\n\nEvery command prints one JSON envelope: {ok, data} or {ok:false, error:{code,...}}."
+  },
+  "backend": {
+    "hyperv": "Hyper-V",
+    "vmware": "VMware Workstation Pro",
+    "virtualbox": "Oracle VM VirtualBox",
+    "qemu": "QEMU (VNC)",
+    "pve": "Proxmox VE",
+    "windows-sandbox": "Windows Sandbox",
+    "mock": "Mock (test only)"
+  },
+  "label": {
+    "sandbox": "Sandbox",
+    "persistent": "Persistent",
+    "expires_in": "Expires in {time}",
+    "no_expiry": "No expiry"
+  },
+  "milestone": {
+    "m1": "session scoping, grants, sandbox lifecycle, Hyper-V privilege gate",
+    "m2": "preset disks and differencing clones",
+    "m3": "screen capture, keyboard and mouse injection",
+    "m4": "MCP stdio server",
+    "m5": "DSH plugin host half",
+    "m6": "DSH plugin client half",
+    "m7": "remaining backends",
+    "m8": "guest agent and delivery"
+  }
+}

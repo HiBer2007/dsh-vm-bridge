@@ -1,0 +1,34 @@
+{
+  "app": {
+    "name": "vmbridge",
+    "description": "统一虚拟机控制内核（CLI、MCP 与 DSH 插件共用同一套 API）。"
+  },
+  "help": {
+    "usage": "vmbridge <命令组> <子命令> [选项]\n\n命令组：\n  version                      打印内核版本信息\n  status                       显示会话、令牌级别、当前后端与计数\n  setup                        选择后端（默认 hyperv）与仅沙箱模式\n  backend list|status|test     查看后端及其能力\n  privilege status             查看令牌级别与各后端所需权限\n  vm create|list|get|start|stop|shutdown|pause|resume|delete|configure|state\n  preset list|get              查询只读预设磁盘\n  auth list                    查看跨会话授权\n  audit list                   读取操作审计记录\n\n全局选项：\n  --session <id>     会话作用域（代理注入；CLI 默认 local-cli）\n  --config-dir <p>   覆盖状态目录\n  --lang <code>      本地化消息（en、zh-CN）\n  --purpose <text>   写入审计的操作简述\n  --pretty           美化 JSON 输出\n\n每条命令输出一个 JSON 信封：{ok, data} 或 {ok:false, error:{code,...}}。"
+  },
+  "backend": {
+    "hyperv": "Hyper-V",
+    "vmware": "VMware Workstation Pro",
+    "virtualbox": "Oracle VM VirtualBox",
+    "qemu": "QEMU（VNC）",
+    "pve": "Proxmox VE",
+    "windows-sandbox": "Windows 沙盒",
+    "mock": "Mock（仅测试）"
+  },
+  "label": {
+    "sandbox": "沙箱",
+    "persistent": "常规",
+    "expires_in": "剩余 {time}",
+    "no_expiry": "不弃用"
+  },
+  "milestone": {
+    "m1": "会话作用域、授权、沙箱生命周期、Hyper-V 权限门",
+    "m2": "预设磁盘与差分盘",
+    "m3": "画面截图、键鼠注入",
+    "m4": "MCP stdio 服务器",
+    "m5": "DSH 插件 Host 半边",
+    "m6": "DSH 插件 Client 半边",
+    "m7": "其余后端",
+    "m8": "Guest Agent 与交付"
+  }
+}
