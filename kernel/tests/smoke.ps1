@@ -124,10 +124,23 @@ try {
       ($purposes -contains 'smoke test create')
   }
 
+  # Regression: non-ASCII arguments must survive. argv is ANSI, so the kernel
+  # re-reads the wide command line; a broken build mangles these bytes and the
+  # JSON dump fails with INTERNAL. Built from code points to keep this file ASCII.
+  Check 'non-ASCII arguments survive the wide-command-line conversion' {
+    $cjk = [string]([char]0x6F14) + [string]([char]0x793A)
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'utf8-args', '--disposition',
+      'persistent', '--purpose', $cjk)
+    $audit = Invoke-Vmbridge @('audit', 'list', '--limit', '5')
+    $match = $audit.json.data.records | Where-Object { $_.purpose -eq $cjk }
+    $r.exit -eq 0 -and $r.json.data.last_purpose -eq $cjk -and ($null -ne $match)
+  }
+
   Check 'vm delete removes the VM' {
     $r = Invoke-Vmbridge @('vm', 'delete', $script:createdId)
     $after = Invoke-Vmbridge @('vm', 'list')
-    $r.exit -eq 0 -and $r.json.data.deleted -eq $true -and $after.json.data.total -eq 0
+    $stillThere = $after.json.data.vms | Where-Object { $_.id -eq $script:createdId }
+    $r.exit -eq 0 -and $r.json.data.deleted -eq $true -and ($null -eq $stillThere)
   }
 
   # ---- sandbox rules ------------------------------------------------------

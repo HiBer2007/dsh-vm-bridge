@@ -450,7 +450,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 
 | 里程碑 | 状态 | 验证证据 |
 |---|---|---|
-| M0 | ✅ 2026-12-14 | 38 项 doctest 全绿 + 30 项 CLI 契约检查全绿（`ctest --test-dir kernel/build`，2/2 passed）；`version`/`backend list`/`privilege status` JSON 正确；mock `create→list→get→start→configure→delete` 往返；`PERMISSION_INSUFFICIENT` 全链路实测 |
+| M0 | ✅ 2026-12-14 | 38 项 doctest 全绿 + 31 项 CLI 契约检查全绿（`ctest --test-dir kernel/build`，2/2 passed）；`version`/`backend list`/`privilege status` JSON 正确；mock `create→list→get→start→configure→delete` 往返；`PERMISSION_INSUFFICIENT` 全链路实测；非 ASCII 参数（中文 purpose）宽字符命令行往返实测 |
 | M1 | 进行中 | — |
 | M2–M8 | 未开始 | — |
 

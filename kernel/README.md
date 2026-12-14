@@ -43,8 +43,8 @@ the build directory without installing anything.
 # unit tests (doctest)
 .\build\vmbridge_tests.exe
 
-# CLI contract smoke test (30 checks: JSON shape, exit codes, scoping, sandbox
-# rules, privilege gate, i18n)
+# CLI contract smoke test (31 checks: JSON shape, exit codes, scoping, sandbox
+# rules, privilege gate, UTF-8 argument handling, i18n)
 powershell -NoProfile -File .\tests\smoke.ps1 -Exe .\build\vmbridge.exe
 
 # both, through CTest

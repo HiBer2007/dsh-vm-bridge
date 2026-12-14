@@ -844,13 +844,9 @@ Json cmd_help(const Args& args) {
 // Entry point
 // ---------------------------------------------------------------------------
 
-int run(int argc, char** argv) {
+int run(const std::vector<std::string>& tokens) {
   bool pretty = false;
   try {
-    std::vector<std::string> tokens;
-    tokens.reserve(static_cast<std::size_t>(argc));
-    for (int i = 1; i < argc; ++i) tokens.emplace_back(argv[i]);
-
     const Args args = Args::parse(tokens, 0, common_switch_names());
     pretty = args.flag("pretty");
 
