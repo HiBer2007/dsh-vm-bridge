@@ -1,0 +1,408 @@
+# PLAN.md — dsh-vm-bridge：统一虚拟机管理组件
+
+> 状态：**待用户确认**。确认之前不写任何实现代码；确认后按 §9 里程碑执行。
+> 登记时间：2026-12-14（Asia/Shanghai）　工作区：`D:\DSH-PluginDEV\Sandbox`
+> 需求来源：用户 2026-12-14 的 10 条要求（见 §2 映射表）。
+
+---
+
+## 1. 目标与定位
+
+提供一套**统一虚拟机操作 API**：把 Hyper-V、VMware Workstation Pro、Oracle VM VirtualBox、QEMU(+VNC)、Proxmox VE（PVE）以及 Windows Sandbox 的虚拟机操作——创建/配置、电源与状态操作、内部画面获取、远程连接、鼠标键盘注入——统一为同一套 API；并以 **C++ Kernel + CLI** 为核心，在其上分别搭建 **MCP 交互通道** 与 **DSH 插件交互通道**。DSH 插件除 AI 工具外还扩充 Web 界面（监视页、侧边栏、虚拟机列表与管理、后端设置，并扩充预设磁盘管理、授权管理、操作审计等页面）。
+
+核心设计原则：
+
+1. **Kernel 先行**：一切能力先存在于 `vmbridge` CLI（C++20）；MCP 与 DSH 插件只是 Kernel 之上的薄适配层。不装 MCP、不装 DSH 也能用 CLI 直接调用（需求 4）。
+2. **会话隔离**：AI 默认只能看到并操作**本会话**创建的虚拟机；跨会话访问必须经用户明确授权（需求 1）。
+3. **诚实的能力矩阵**：各后端能力差异（截图/键鼠/远程连接）显式建模，在 API 返回值与 UI 中呈现，不假装全能。
+4. **AI 操作可读**：每个 AI 工具必填 `purpose`（操作简述），显示于工具调用卡片并写入审计（需求 8）。
+5. **沙箱优先**：预设磁盘只读 + 差分盘，秒级创建「用后即弃」的测试机；到期自动销毁（需求 2、3）。
+6. **安装期选型**：安装时选定后端（默认 Hyper-V）；可安装为仅沙箱模式（此时可用 Windows Sandbox）（需求 5、6）。
+
+## 2. 需求映射
+
+| # | 需求摘要 | 设计章节 | 满足方式 |
+|---|---|---|---|
+| 1 | 统一各虚拟化平台操作 API + 会话级实例查询（跨会话需授权） | §3 §5.3 §5.4 §7.3 | 统一对象模型与 CLI/MCP/插件三通道同构；kernel 以 `owner_session` 过滤查询，grant 表管授权 |
+| 2 | 预设磁盘：只读、用于沙箱化跑工具、登记元数据（简述/详述/名称 id `命名空间:名称`）、多条件筛选 | §5.6 §7.5 | SQLite 注册表 + 只读校验 + 差分盘创建 VM；`preset list` 多筛选项；插件预设磁盘页 |
+| 3 | 创建 VM 指定 沙箱（含最晚弃用时间）/常规 | §5.5 | `disposition: sandbox|persistent`；sandbox 必填 `expire_at`；janitor 到期销毁 |
+| 4 | Kernel 用 C++，CLI 可直接调用；其上搭 MCP 通道与 DSH 插件通道；插件含 UI 页面（需扩充） | §5 §6 §7 | C++20 Kernel，`vmbridge` CLI；`vmbridge mcp`；DSH 插件 Host+Client 双半边 |
+| 5 | 安装时选定后端，默认 Hyper-V | §5.8 | `vmbridge setup` 向导 + 插件首次打开设置页引导，默认 hyperv |
+| 6 | 可仅含沙箱模式，后端可为 Windows Sandbox | §5.8 §5.7 | `--sandbox-only` 安装模式；windows-sandbox 后端（能力受限，见矩阵） |
+| 7 | 支持远程主机后端：Hyper-V、QEMU+VNC、PVE | §5.9 | backend profile 区分 local/remote；WinRM/SSH/HTTPS；凭据加密存储 |
+| 8 | AI 操作时明确指出在干嘛（简述）并显示于工具调用 | §7.2 §7.3 §7.6 | 所有工具必填 `purpose`；自定义工具卡片高亮显示；审计落库 |
+| 9 | 插件工具图标为虚拟机线条图标，出几个候选让用户选 | §8 | 4 个 36×36 线条图标候选（已画好，见 `design/icon-candidates/`） |
+| 10 | i18n | §7.7 §5.11 | 插件 UI 走 Client locale（zh-CN/en-US 起步）；CLI `--lang` + 资源文件 |
+
+## 3. 命名、仓库与许可证
+
+- **组件名**：`dsh-vm-bridge`（符合既有约定：DSH 插件 `dsh-` 前缀）；Kernel 二进制 **`vmbridge`**；DSH 插件包名 `@local/dsh-vm-bridge`；MCP server 名 `vmbridge`。备选名见 §13。
+- **项目根**：`D:\DSH-PluginDEV\Sandbox`（本 PLAN.md 所在地；C++ 构建产物体积大，不宜放 C 盘用户目录）。备选位置见 §13。
+- **许可证**：LGPL-3.0（与 dsh-job-terminal、dsh-retry-now 等自建插件一致）；GitHub 仓库 `HiBer2007/dsh-vm-bridge`（gh CLI 创建，SSH）。LICENSE 文件只用官方正文（避免 GitHub 识别成 Other）。
+- **目录结构**：
+
+```
+D:\DSH-PluginDEV\Sandbox\
+├─ PLAN.md
+├─ design/icon-candidates/        # §8 图标候选（已在库）
+├─ kernel/                        # C++20 Kernel
+│  ├─ CMakeLists.txt
+│  ├─ src/
+│  │  ├─ main.cpp                 # CLI 分发
+│  │  ├─ core/                    # 状态库、会话作用域、注册表、沙箱清扫、审计
+│  │  ├─ backends/                # hyperv/ vmware/ vbox/ qemu/ pve/ winsandbox/ mock/
+│  │  ├─ rfb/                     # VNC(RFB) 客户端（截图/键鼠/流）
+│  │  ├─ mcp/                     # MCP stdio server
+│  │  └─ util/                    # JSON、子进程、WinHTTP、WIC、WMI 封装
+│  ├─ third_party/                # nlohmann/json 头文件、SQLite amalgamation（vendored）
+│  └─ tests/                      # doctest 单测 + mock 后端集成测试
+└─ plugin/                        # DSH 插件（= bundle 包根）
+   ├─ package.json                # @local/dsh-vm-bridge，dsh.bundle.patch + dsh.client
+   ├─ cordis.patch.yml
+   ├─ index.js                    # Host 半边：工具/投影/路由/凭据/命令
+   ├─ client.js                   # Client 半边：页面/插槽/工具卡片/locale
+   ├─ locale/zh-CN.json en-US.json
+   ├─ bin/vmbridge.exe            # 预编译 Kernel（或 Config.kernelPath 指向外部）
+   ├─ docs/DETAIL.md
+   └─ icon.svg                    # 用户选定的 §8 候选
+```
+
+## 4. 总体架构
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│  AI / 自动化脚本 / 运维人员                                      │
+└──────┬───────────────────┬─────────────────────┬────────────────┘
+       │ CLI（直接调用）     │ MCP 客户端           │ DSH（Web GUI + Agent）
+       ▼                   ▼                     ▼
+┌──────────────┐   ┌──────────────────┐   ┌──────────────────────────────┐
+│ vmbridge CLI │◄──│ vmbridge mcp     │   │ DSH 插件 @local/dsh-vm-bridge │
+│  (C++ Kernel)│   │ (stdio JSON-RPC) │   │ Host：ctx.tools.register      │
+│              │   │ Kernel 内实现    │   │       spawn vmbridge.exe      │
+│  统一 API     │◄──┼──────────────────┼───┤ Client：main 面板页面/侧栏/     │
+│  会话作用域   │   │ 工具=CLI 同构    │   │  右侧栏/工具卡片/locale        │
+│  授权/审计    │   └──────────────────┘   └──────────────────────────────┘
+│  预设磁盘     │              ▲                        ▲
+│  沙箱清扫     │              │ spawn CLI / WS 流       │ slot/Remote/credentials
+└──────┬───────┴──────────────┴────────────────────────┴
+       ▼
+┌────────────────────────────────────────────────────────────────┐
+│ 后端抽象层（统一接口 IBackend）                                  │
+│ hyperv(local/remote) │ vmware │ vbox │ qemu+VNC(local/remote)   │
+│ pve(remote) │ windows-sandbox │ mock（开发/CI）                   │
+└────────────────────────────────────────────────────────────────┘
+```
+
+- 三通道**同构**：MCP 工具、DSH 插件工具与 CLI 子命令一一对应、参数同名（含 `purpose`）。Kernel 是唯一业务实现处。
+- DSH 插件 Host 半边通过 `ctx.get('subprocess')` 或 `child_process` 生成 `vmbridge.exe` 进程并解析 JSON；屏幕流经 `webServer.registerUpgrade` 的 WebSocket 路由代理 Kernel 帧流。
+- 远程后端凭据：DSH 模式优先存 `ctx.credentials.modifyRecord()`；CLI 模式存 DPAPI 加密的本地凭据库。
+
+## 5. Kernel 设计（C++）
+
+### 5.1 技术选型
+
+| 项 | 选择 | 理由 |
+|---|---|---|
+| 标准 | C++20 | 协程/结构化绑定可用，本机 GCC 16.2 与 MSVC 均支持 |
+| 构建 | CMake ≥3.24 + CTest | 跨 MSVC/MinGW；M0 探测本机优先 MSVC，否则 `H:\mingw64` GCC 16.2 |
+| JSON | nlohmann/json（vendored 头文件） | 单头、稳 |
+| 状态库 | SQLite amalgamation（vendored） | 预设磁盘多条件筛选、审计查询天然 SQL；单文件、无服务进程 |
+| HTTP(S) | WinHTTP（PVE REST、远程 API） | 原生无第三方依赖 |
+| 截图编解码 | WIC（Windows Imaging Component） | 原生 PNG 编解码 |
+| 子进程 | Win32 CreateProcess 封装 | 调 powershell.exe / ssh.exe / VBoxManage / vmrun / qemu-img |
+| Hyper-V | WMI `root\virtualization\v2`（COM）+ PowerShell 兜底 | 原生快；复杂操作（差分盘、Export）走 PS 一行命令 |
+| VNC | 自实现 RFB 3.x 客户端（~1.5k 行） | 截图/键鼠/帧流三用途；无重依赖 |
+| 单测 | doctest | 轻量、快 |
+| i18n | JSON 资源文件（`res/i18n/<lang>.json`） | 与插件 locale 风格一致 |
+
+不引入 libvirt：目标平台以 Windows 宿主为主，libvirt 在 Windows 上对 Hyper-V/VMware/VBox 覆盖不全且引入重量级服务。
+
+### 5.2 数据模型（SQLite，`%LOCALAPPDATA%\vmbridge\state.db`）
+
+```
+vms        (id TEXT PK, backend, backend_ref, name, owner_session,
+            disposition /*sandbox|persistent*/, expire_at, state, config JSON,
+            preset_id?, tags, created_at, updated_at, last_purpose)
+presets    (id TEXT PK /*ns:name*/, namespace, name, title, summary /*简单描述*/,
+            detail /*详细描述*/, os, arch, tags, format, size_bytes, file_path,
+            sha256, backend_compat, version, created_at, read_only=1)
+grants     (id PK, owner_session, grantee_session, vm_id? /*null=全部*/,
+            until, granted_by, note, created_at)
+audit      (id PK, ts, session, vm_id?, op, purpose, args JSON, result)
+backend_profile (id PK, type /*hyperv|...*/, mode /*local|remote*/, endpoint,
+            credential_ref, extra JSON, is_active)
+meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版本 */
+```
+
+- 预设磁盘镜像与差分盘放 `%LOCALAPPDATA%\vmbridge\images\`（可用 Config 改目录）。
+- 预设镜像文件设 **只读 ACL + kernel 每次 hash 校验**，注册后不可被 VM 写入（VM 一律挂差分盘/写时复制副本）。
+
+### 5.3 CLI 命令面（统一 API，全部 JSON 输出）
+
+全局参数：`--session <id>`（作用域，DSH/MCP 自动注入）、`--config-dir`、`--lang`、`--json`（默认开）。
+
+```
+安装/后端
+  vmbridge setup [--backend <id>] [--sandbox-only] [--remote <profile>]   # 交互向导，写 meta；默认 hyperv
+  vmbridge backend list                 # 支持的后端 + 本机可用性探测
+  vmbridge backend status               # 当前后端、能力矩阵、版本
+  vmbridge backend test                 # 连接/能力自检
+
+实例（需求 1、3：会话作用域 + 沙箱）
+  vmbridge vm create --name N [--preset ns:name] [--disposition sandbox|persistent]
+                      [--expire-at ISO8601|+2h]   # sandbox 必填
+                      [--cpu N] [--mem GB] [--disk GB] [--iso path] [--net nat|none] ...
+  vmbridge vm list [--state ...] [--disposition ...] [--tag ...] [--text 关键词]
+                   [--owner mine|all|<sessionId>] [--json]      # 默认 mine；all 需要授权或用户上下文
+  vmbridge vm get <id>                  # 含后端能力子集、沙箱剩余时间
+  vmbridge vm configure <id> [--cpu ...]
+  vmbridge vm start|pause|resume|stop [--force] <id>
+  vmbridge vm shutdown <id>             # 优雅关机（后端信号）
+  vmbridge vm delete <id> [--purge]     # 删实例+差分盘
+  vmbridge vm snapshot <id> --name ...  # 仅 persistent
+  vmbridge vm state <id> / vm metadata <id> --set k=v ...
+
+画面 / 键鼠 / 远程连接（需求 1）
+  vmbridge screen capture <id> --out <png> [--max-w ...]      # 按 §5.7 路线
+  vmbridge screen stream <id> [--ws-port ...|--stdout]        # 帧流
+  vmbridge input send <id> --move x y | --click left|right|double | --wheel dx dy
+                        | --text <str> | --key <key> | --combo ctrl+s
+  vmbridge connect info <id>            # RDP/VNC/noVNC 地址 + 一次性凭据/票据
+
+预设磁盘（需求 2）
+  vmbridge preset register --from-vm <id> [--disk <idx>] --id ns:name --title T
+                           --summary S --detail D [--os ...] [--arch ...] [--tag ...]
+                           [--user-confirm]                   # 封盘需确认；AI 工具路径带用户确认
+  vmbridge preset import --file <img> ...（同上元数据）
+  vmbridge preset list [--ns] [--name~] [--tag] [--os] [--arch] [--backend 兼容]
+                       [--size min..max] [--text 关键词(全文)] [--sort created|name|size]
+  vmbridge preset get <id> / preset remove <id> [--confirm]
+
+授权（需求 1：跨会话）
+  vmbridge auth grant --to <session> [--vm <id>|--all] [--until ISO]   # 控制台交互确认
+  vmbridge auth revoke [--id ...|--session ...]
+  vmbridge auth list / auth requests     # 待确认请求（DSH 卡片确认路径）
+审计
+  vmbridge audit list [--session] [--vm] [--limit N]
+
+通道与维护
+  vmbridge mcp [--session <id>]           # MCP stdio server（§6）
+  vmbridge janitor [--daemon]             # 沙箱到期清扫（被动触发亦可）
+  vmbridge version / status
+```
+
+**输出约定**：成功 `{"ok":true,"data":...}` 退出码 0；失败 `{"ok":false,"error":{"code","message","hint?","backend?"}}`，错误码枚举（`NOT_FOUND`、`NO_GRANT`、`BACKEND_UNSUPPORTED`、`PRESET_REQUIRED_FIELDS`、`SANDBOX_EXPIRED`…）。所有命令帮助文本走 i18n 资源。
+
+### 5.4 会话作用域与跨会话授权（需求 1）
+
+- **默认隐藏**：`vm list/get` 一律按 `owner_session = --session` 过滤；后端里的"野生"虚拟机（非本组件创建）**不出现在 AI 视野**，只能经 `--owner all` + grant 或 UI（用户自己看）。
+- **授权模型**：`grants` 表记录「谁(owner_session) 授权 谁(grantee_session) 访问哪个 VM（或全部）直到何时」。grant 只能由 **属主会话的用户** 发起：
+  - CLI：`auth grant` 控制台 `y/n` 交互确认（`--yes` 显式跳过交互仅限人类脚本场景）。
+  - DSH 插件：AI 调 `vm_auth_request` 工具 → Host 落一条 `pending` 请求 → **用户在界面确认卡片/授权页点「允许」**后才生效（一次性 / 限时两种粒度）。用户可在授权页随时撤销。
+  - MCP：请求卡片不可用时，MCP 工具返回明确的「需用户在宿主机执行 `vmbridge auth grant ...`」指引。
+- Kernel 层强制：所有 vm 操作入口统一过 `requireAccess(session, vm)`；未命中 owner/grant 即返回 `NO_GRANT`。
+- 审计表记录每次操作（含 purpose），用户可在插件审计页看到「哪个会话、何时、对哪台 VM、干了什么」。
+
+### 5.5 沙箱生命周期（需求 3）
+
+- `vm create` 必填 `disposition`；`sandbox` 必填 `expire_at`（ISO8601 或 `+2h` 相对；上限可在 Config 配置，默认 24h）。
+- 到期动作：优雅关机 → 等待 → 强制停止 → 删除实例与差分盘 → 审计记录 `SANDBOX_EXPIRED`。
+- 清扫器：两种实现并存——(a) 惰性：每次 CLI 调用先扫过期项；(b) 常驻：`vmbridge janitor --daemon`（DSH 插件 Host 侧以 ctx.timer 周期触发亦可）。
+- UI 沙箱卡片显示剩余时间（定宽数字槽位 + `---` 占位，遵循既有 UI 纠正条目）。
+
+### 5.6 预设磁盘（需求 2）
+
+- **登记字段**：`id`=`命名空间:名称`（如 `tools:win11-base`）、`title`、`summary`（简单描述，一句话）、`detail`（详细描述，Markdown 文本：含什么工具、登录方式、注意事项）、`os`、`arch`、`tags[]`、`backend_compat[]`、`version`。AI 登记时 summary/detail/id 三者必填（Kernel 校验非空非模板）。
+- **来源**：① 从本会话沙箱 VM 封盘（`preset register --from-vm`：关机 → 转格式 → 只读化 → 入库）；② 导入现成镜像文件。
+- **只读保证**：入库文件设只读 ACL；每次使用前 hash 校验；VM 创建一律基于它做**差分盘**（Hyper-V: VHDX parent；QEMU: qcow2 backing；VBox: 差异介质；VMware: linked clone；PVE: linked clone）。预设盘本身永不挂为可写。
+- **查询**：`preset list` 提供命名空间、名称模糊、tag、os/arch、后端兼容、大小区间、创建时间排序、`--text` 全文（标题+简述+详述+tags）共 8 个筛选项；工具侧 `vm_preset_query` 同参数。
+- **删除保护**：有活跃差分盘引用时拒绝删除（列出引用）。
+
+### 5.7 后端抽象与能力矩阵
+
+`IBackend` 接口（创建/配置/电源/状态/截图/键鼠/连接信息/差分盘工厂），各后端实现，并**显式声明能力**（`capabilities{create, configure, screenshot: none|low|full, input: none|full, remoteConnect, snapshot, presetStyle}`）。API 返回与 UI 渲染都基于该声明做能力适配，而不是碰运气。
+
+| 后端 | 模式 | 截图 | 键鼠 | 远程连接 | 预设盘 |
+|---|---|---|---|---|---|
+| Hyper-V | 本地+远程 | WMI 缩略图(低清)→RDP/guest-agent 增强 | 原生无 → guest-agent / RDP | RDP | VHDX 差分盘 |
+| VMware Workstation | 本地 | vmrun captureScreen | 开启 VM 内嵌 VNC 后走 VNC | VNC | linked clone |
+| VirtualBox | 本地 | screenshotpng | keyboardputscancode / 内置 VNC | VNC | 差异介质 |
+| QEMU+VNC | 本地+远程 | RFB ✓ | RFB ✓ | VNC | qcow2 backing |
+| PVE | 远程 | noVNC websocket ✓ | noVNC websocket ✓ | noVNC URL(票据) | linked clone |
+| Windows Sandbox | 本地 | ✗ | ✗ | ✗ | 只读映射目录+启动脚本（模拟） |
+| mock | 本地(开发) | 测试 RFB 源 ✓ | ✓ | — | 假盘 |
+
+**画面/键鼠三路线**（按后端择优，全部封装进统一 API）：
+1. **RFB/VNC**（QEMU、PVE、VBox、开 VNC 的 VMware）：自实现 RFB 客户端——capture（单帧 PNG）、stream（帧流 WS）、input（指针事件 + scancode）。
+2. **原生接口**（VBox scancode、vmrun captureScreen、Hyper-V WMI 缩略图）。
+3. **guest-agent 增强（后续里程碑）**：预设磁盘内预装 `vmbr-agent`（Guest 内 HTTP 服务：截屏/键鼠/exec/文件上传），补齐 Hyper-V/VMware 的「高清截图+键鼠」。预设盘天然带 agent，正好服务「沙箱化跑工具」主场景。
+
+`connect info` 统一返回：`{kind: rdp|vnc|novnc, address, one_time_credential|url, expires_at}`，DSH 界面提供「打开远程连接」按钮（novnc 直接内嵌监视页，rdp/vnc 交系统客户端）。
+
+### 5.8 安装期后端选择与 sandbox-only（需求 5、6）
+
+- `vmbridge setup`：交互向导（列表+探测结果+能力说明）→ 选后端（**默认 Hyper-V**）→ 远程则录入主机/凭据 → 写 `meta`。之后 CLI/插件全部按 `meta.active_backend` 走。
+- `--sandbox-only`：安装为**仅沙箱模式**——`vm create` 强制 `disposition=sandbox`，persistent 被拒（错误码 `SANDBOX_ONLY`）；后端可选 `windows-sandbox`（无需 Hyper-V）。此模式解除需重跑 setup。
+- DSH 插件：安装后首次打开「后端设置」页触发同样的引导（默认 Hyper-V）；后端可后期在设置页更换（= 重跑 setup 向导），页面显示能力矩阵变化提醒。
+- Windows Sandbox 后端：生成 `.wsb`（vGPU/网络开关、只读映射预设工具目录、LogonCommand 启动脚本）；能力声明 `screenshot:none, input:none`——AI 调 screen/input 时返回明确的 `BACKEND_UNSUPPORTED`+说明。UI 能力矩阵如实展示。
+
+### 5.9 远程后端与凭据（需求 7）
+
+- `backend_profile(mode=remote)`：Hyper-V → PowerShell Remoting/WinRM；QEMU → `ssh.exe` 隧道 QMP/VNC；PVE → WinHTTP REST（API Token）。
+- 凭据：CLI 模式 → DPAPI 加密落 `%LOCALAPPDATA%\vmbridge\credentials.dat`；DSH 模式 → `ctx.credentials.modifyRecord()` 存取，Host 调 kernel 时经环境变量一次性注入，不落会话日志。
+- 远程连接失败重试与超时统一在 backend 层；`backend test` 出诊断报告。
+
+### 5.10 输出与 i18n（需求 10，Kernel 侧）
+
+- `--lang` / `meta.lang` / `LANG` 环境变量；资源文件 `res/i18n/en.json`、`zh-CN.json`，缺键回退 en。错误码 + 本地化消息双层：程序化消费用 code，人读用 message。
+
+## 6. MCP 通道
+
+- **实现**：`vmbridge mcp` **在 Kernel 内实现**（stdio JSON-RPC 2.0，MCP 协议 2025-06-18 与 2024-11-05 双兼容；capabilities: tools）。零 Node 依赖，单二进制。备选方案（Node 薄包装壳）记于 §13，未获同意不采用。
+- **会话作用域**：MCP server 启动参数/环境 `--session`；多个 MCP 客户端各起各的 server 进程、各带各的 session id，天然隔离。
+- **工具清单**与 CLI 同构（`vm_create` `vm_list` `vm_get` `vm_start` `vm_stop` `vm_shutdown` `vm_delete` `vm_configure` `vm_screen_capture` `vm_input_send` `vm_connect_info` `vm_preset_query` `vm_preset_get` `vm_preset_register` `vm_auth_request` `vm_backend_status` `vm_audit_list`），每个工具 schema 中 `purpose` **必填**（1–120 字）。
+- 验证：Node 测试脚本作 MCP 客户端跑 initialize/tools/list/tools/call 全链路；DSH 侧可选：配置型 bundle 挂 `@deepseek-ai/dsh-mcp-client`（stdio command=vmbridge）供「只装 MCP 不装插件」的场景。
+
+## 7. DSH 插件通道
+
+### 7.1 包结构与分发
+
+- `@local/dsh-vm-bridge`（bundle，cordis.patch.yml 插入 Host row `vm-bridge` + Client 模块）；按既有约定安装只走 `plugin_manager install_bundle`（target=本目录绝对路径），验证按 convention-dsh 四步（list_plugins→SSE graph→inspect provider）。
+- Kernel 定位：Config `kernelPath`（默认 `plugin/bin/vmbridge.exe`，可指向外部构建产物）；M0 起二进制随包分发。
+- 插件 `Config`：`backend`（默认 hyperv）、`sandboxOnly`、`imagesDir`、`defaultSandboxTtlHours`、`kernelPath`、`streamPort?`；Config schema 经 `Config.listConfigs` 校验后写。
+
+### 7.2 Host 半边
+
+- **工具注册**（`ctx.tools.register`，普通对象定义，不 import @deepseek-ai 包）：§6 同名 18 个工具。执行时从工具执行上下文取当前会话 id 作为 `--session`；spawn `vmbridge <cmd> --json` 解析输出。
+- **purpose 强制**：工具入口校验非空（≤120 字），随调用写入 audit；工具结果 JSON 尾部附 `purpose` 回显。
+- **授权交互**：`vm_auth_request` → pending 请求落库 → Host `ctx.sessionProjections` 单元 `vmBridge` 携带 `pendingAuthRequests` → Client 卡片渲染「允许一次/允许到 HH:mm/拒绝」按钮 → 经 slash 命令/Remote 回 Host 落 grant。参考 dsh-exec-privilege 的专用确认流模式。
+- **sessionProjections `vmBridge`**：state 含 `bySession{vms:[{id,name,state,disposition,expireAt,backend}],presets:摘要计数,pendingAuthRequests}`；`wire.view` 输出已计算摘要 → 客户端 `useProjection`；跨会话监视页读 `ctx.sessions.list` 的 `projectionsBySession`（沿用 dsh-visible-sleep 的成熟路径）。
+- **webServer**：`register(route '/vm-bridge/screenshot/<vmId>.png')`（带 `connection.requestRejection` cookie 校验）+ `registerUpgrade('/vm-bridge/stream')` WebSocket 代理 kernel `screen stream`；监视页实时画面走它。
+- **凭据**：远程后端凭据经 `ctx.credentials` 存取；设置页录入。
+- **slash 命令**：`/vm`（打开 VM 管理页）、`/vm-backend`（打开后端设置）、`/vm-grant`（打开授权页）。
+- **定时**：`ctx.timer.interval` 周期触发 `vmbridge janitor` + 投影刷新（含沙箱到期事件）。
+- **可选 systemPrompt 小节**：一段 ≤80 词的固定文本（当前后端能力摘要 + 预设查询提示），控制 token 成本并按 tool-design 原则不与工具描述重复。
+
+### 7.3 AI 工具清单（含需求 8 的 purpose）
+
+| 工具 | 关键参数 | 说明 |
+|---|---|---|
+| `vm_create` | name, preset?, disposition, expire_at?, cpu?, mem?, **purpose*** | 创建（沙箱需 expire_at） |
+| `vm_list` / `vm_get` | 筛选项同 CLI / id, **purpose*** | 会话作用域查询 |
+| `vm_start` `vm_stop` `vm_shutdown` `vm_delete` `vm_configure` `vm_snapshot` | id + 各参数, **purpose*** | 生命周期 |
+| `vm_screen_capture` | id, max_w?, **purpose*** | 返回 PNG 路径+缩略图（DSH 卡片内显示） |
+| `vm_input_send` | id, 动作(mouse/text/key/combo), **purpose*** | 键鼠注入 |
+| `vm_connect_info` | id, **purpose*** | RDP/VNC/noVNC 连接信息 |
+| `vm_preset_query` / `vm_preset_get` | 8 筛选项 / id, **purpose*** | 预设查询 |
+| `vm_preset_register` | from_vm, id, title, summary, detail, ... , **purpose*** | 封盘登记（需用户确认卡片） |
+| `vm_auth_request` | to_session?, vm_id?, until?, **purpose*** | 跨会话授权申请（用户确认） |
+| `vm_backend_status` / `vm_audit_list` | **purpose*** | 后端能力/审计查询 |
+
+所有 `purpose*` 必填、超长拒绝；结果错误码与 CLI 一致。
+
+### 7.4 Client 半边（插槽映射，全部基于本机实测的 Slot 树）
+
+| UI 面 | 插槽 | 内容 |
+|---|---|---|
+| 左侧栏入口 | `sidebar.panellist` | 「虚拟机」入口（选定图标）→ `main` 面板 key `vm-bridge` |
+| 主面板页面 | `main`（key=vm-bridge） | 顶部 tab：监视 / 虚拟机列表 / 预设磁盘 / 后端设置 / 授权 / 审计 |
+| 右侧栏快览 | `sidebar.right.pane.tab` | 本会话 VM 状态卡片（含沙箱倒计时定宽槽位） |
+| 标题栏入口 | `conversation.session.header.utilities` | VM 计数小按钮（沿用 visible-sleep 模式） |
+| 工具调用卡片 | `tool.call.toolview`（key=各 vm_* 工具名） | VM 线条图标 + **purpose 高亮** + 结果摘要/截图缩略图 |
+| 会话菜单 | `sidebar.workspaces.session.menu.item` | （可选）会话菜单「查看其虚拟机」（跳授权） |
+| bundle 配置页 | `plugins.bundle.config`（key=@local/dsh-vm-bridge） | kernelPath 等基础配置 |
+| 首启引导 | `plugins.bundle.activation`（key=@local/dsh-vm-bridge） | 安装后引导文案 → 后端选择向导 |
+
+- 渲染纪律：全部走 `ctx.locale` 字典；样式只引用 `--dsw-alias-*` 主题 token；实时数值定宽 + `---` 占位；React 来自浏览器模块表，不重复安装；页面组件放 `main` 面板而非 iframe。
+
+### 7.5 页面设计（含"需要扩充"部分）
+
+1. **监视页**：当前会话 VM 网格卡片——实时缩略图（WS 流或最近 capture）、状态灯、沙箱剩余时间、后端徽标；点击进单机详情（画面大图 + 最近操作）。
+2. **虚拟机列表与管理**：分「我的 / 全部（含授权标记）/ 沙箱」筛选；行操作 start/pause/stop/delete/connect/续期；跨会话 VM 只读展示授权来源。
+3. **预设磁盘**：卡片列表（筛选器同 CLI 8 项）+ 详情抽屉（title/summary/detail/os/tags/大小/版本/引用数）；「从虚拟机封盘」入口（走确认卡片）；删除保护提示。
+4. **后端设置**：当前后端 + 能力矩阵可视化；换后端向导（= setup）；远程主机与凭据管理（credentials 桥接）；镜像目录、清扫周期、默认沙箱 TTL；sandbox-only 开关提示。
+5. **授权管理**：grants 列表（谁授权谁、对象、到期）、撤销按钮、待确认请求处理（AI 发起 `vm_auth_request` 后在此/卡片放行）。
+6. **操作审计**：时间线表（会话、VM、操作、purpose、结果），按会话/VM 筛选——需求 8 的用户侧呈现。
+
+### 7.6 工具卡片与图标（需求 8、9）
+
+- `tool.call.toolview` 为每个 `vm_*` 工具注册自定义视图：卡片头部为**选定的 VM 线条图标（inline SVG，currentColor）+ 工具名 + purpose 文本**；`vm_screen_capture` 卡片直接内嵌截图缩略图；`vm_create` 显示配置摘要与沙箱到期。
+- 插件/bundle 行图标：同一设计的独立 SVG 文件（`plugin/icon.svg`，36×36）。
+- 候选与选择见 §8。
+
+### 7.7 i18n（需求 10，插件侧）
+
+- `locale/zh-CN.json`、`en-US.json` 起步，key 全覆盖（页面、卡片、右栏、命令、`meta.title/description`）；实现期写 key 对齐校验脚本（两语言缺键即测试失败），后续语言按 `locale.register` 直接加字典。
+- 工具 schema（模型面向）**英文**、`purpose` 由 AI 按当前对话语言填写（给用户看）；UI 文案完全本地化——此分工列为决策点（§13-D4）。
+
+## 8. 图标候选（需求 9，已画好待选）
+
+文件在 `design/icon-candidates/`（36×36、2px 圆头线条、透明底、中性蓝 `#4a7fa8`，与 dsh-job-terminal 图标同一语言；合预览 `preview.svg`）：
+
+| 候选 | 文件 | 语义 |
+|---|---|---|
+| A 屏幕播放 | `icon-a-screen-play.svg` | 显示器+播放三角：「运行虚拟机」 |
+| B 层叠窗口 | `icon-b-layered-windows.svg` | 屏内三层叠窗：「虚拟化/多实例」 |
+| C 机架窗口 | `icon-c-rack-window.svg` | 机架+窗口格+状态点：「宿主机/机架」 |
+| D 屏幕光标 | `icon-d-monitor-cursor.svg` | 屏+鼠标指针+输入线：「画面+键鼠操控」 |
+
+选定后：插件行/工具卡片/侧栏入口统一使用；inline 版本描边改 `currentColor` 以适配明暗主题。
+
+## 9. 里程碑与验证
+
+| 里程碑 | 内容 | 验证标准 |
+|---|---|---|
+| M0 | 环境探测（MSVC/MinGW、本机 Hyper-V/VBox/VMware 可用性）；Kernel 骨架、CLI 分发、JSON/错误码、SQLite、mock 后端、doctest+CTest | `vmbridge version/backend list` JSON 正确；mock `vm create→list→get` 往返；ctest 全绿 |
+| M1 | 会话作用域 + grants + 审计 + 沙箱生命周期（mock 上）；`janitor` | 隔离/授权/到期清扫单测含负例（NO_GRANT、SANDBOX_ONLY） |
+| M2 | 预设磁盘：登记/导入/8 项筛选/只读 ACL+hash/差分盘工厂（mock + Hyper-V VHDX） | 筛选 SQL 单测；只读与差分盘真机验证（Hyper-V 可用时） |
+| M3 | 画面/键鼠：RFB 客户端（对 mock 的测试 RFB 源）+ Hyper-V 缩略图 + 各后端 screenshot 路线 | RFB 往返单测；mock `screen capture`/`input send` 全链路 |
+| M4 | `vmbridge mcp`（initialize/tools/ping）+ MCP 客户端测试脚本 | stdio 全链路脚本通过；purpose 必填生效 |
+| M5 | DSH 插件 Host 半边：工具 18 个 + purpose + 投影 + janitor 定时 + credentials | install_bundle→list_plugins active→新会话 `vm_list` 实测；convention-dsh 四步 |
+| M6 | DSH 插件 Client 半边：main 页面 ×6、侧栏/右栏/工具卡片、图标、zh-CN/en-US i18n | inspect provider 自检 + slots 注册验证 + key 对齐测试；像素留用户目视（无浏览器控制） |
+| M7 | 其余后端：VBox → VMware → QEMU(本机/远程) → PVE → Hyper-V 远程 → Windows Sandbox + sandbox-only 模式 | 每后端 `backend test` + 真机 smoke（按用户环境逐台验证） |
+| M8 | guest-agent 增强（预设盘内置，补 Hyper-V/VMware 高清截图+键鼠）；文档 DETAIL.md、LICENSE、gh 建仓、完整交付报告 | agent 截图/键鼠/exec 真机验证；GitHub license 识别 LGPL-3.0 |
+
+依赖关系：M0→M1→M2→M3→M4→M5→M6 为主线；M7 各后端相互独立可在 M3 后并行插入；M8 最后。真机后端按「本机装了什么」探测结果排优先级，未安装的后端只验收 `backend test` 的诊断路径。
+
+## 10. 测试策略
+
+- **C++**：doctest 单测（作用域/授权/清扫/筛选/RFB 协议帧解析）+ mock 后端集成测试（全命令往返）；ctest 一键。
+- **插件**：按 convention-dsh 自检——`node --check`、SVG/JSON 解析、node:test（假 `window.__ModuleLoader__` + React/ctx 桩）+ jsdom 渲染测试；`__internals` 导出纯逻辑。
+- **i18n**：两语言 key 对齐脚本。
+- **MCP**：客户端脚本回归（协议双版本）。
+- 每次改代码后按既有坑避免：编译与测试分命令跑；`pwsh` 传参整体加引号；commit 信息不含英文双引号。
+
+## 11. 风险与降级
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| 本机后端可用性未知（无 QEMU 实测记录；Hyper-V/VBox/VMware 未探测） | 真机验证受阻 | M0 先探测；mock 后端保证全链路可开发可 CI；真机按环境逐台验收 |
+| Hyper-V 原生无键鼠/高清截图 | 交互能力受限 | 缩略图兜底 + RDP + M8 guest-agent（预设盘预装，主场景全覆盖）；能力矩阵如实展示 |
+| Windows Sandbox 无控制 API | 仅生命周期 | 模式限定 sandbox-only；screen/input 返回明确 UNSUPPORTED |
+| C++ 工具链 | 构建受阻 | MSVC 优先、MinGW-w64（GCC 16.2，本机已验证 C++20）兜底 |
+| MCP 协议演进 | 兼容性 | 只实现 initialize/tools/ping 稳定集，双版本声明 |
+| DSH 0.2.2-rc.5 slot/Remote 变动 | UI 断裂 | 实现期逐一 `Slots.listSubTree` 复核；convention-dsh 验证四步；遮蔽类改动不采用（本组件全走新增座位） |
+| 单二进制体积/构建时长 | 分发 | vendored 依赖仅 2 个（nlohmann、SQLite）；kernel 不做 P2P 大文件；镜像不随 git |
+
+## 12. 非目标（本期不做）
+
+- Linux 宿主/KVM 后端（接口已留 `IBackend` 扩展位）。
+- 嵌入完整 noVNC/RDP 客户端实现（`connect info` 交系统客户端，noVNC 内嵌仅评估）。
+- 虚拟机集群/多后端并发混用（单激活后端 + 可切换，符合需求 5）。
+- 修改 DSH 内置页面（全部走新增座位，不遮蔽内置条目）。
+
+## 13. 待确认决策点
+
+- **D1 总体**：本 PLAN 是否批准？可整体批准或只批准 M0–M3 先行。
+- **D2 图标**：A/B/C/D 选一个（§8）。
+- **D3 位置与命名**：项目根用当前工作区 `D:\DSH-PluginDEV\Sandbox`、名称 `dsh-vm-bridge`（内核 `vmbridge`）？或按约定挪 `C:\Users\HiBer2007\dsh-plugins\dsh-vm-bridge`？或改名？
+- **D4 工具语言**：工具 schema 英文（模型面向）+ UI/purpose 中文优先，是否接受？
+- **D5 MCP 实现**：Kernel 内实现（推荐，单二进制零 Node 依赖）；或改用 Node 薄包装。
+- **D6 里程碑微调**：M7 后端顺序按你机器上实际装了什么调整；是否在确认后由我先跑 M0 环境探测再回报顺序建议。
+
+## 14. 确认后的执行顺序
+
+1. 建目标与任务清单（todo）→ M0 环境探测（工具链、Hyper-V/VBox/VMware/QE 现状）并回报 D6 排序建议。
+2. 按 §9 逐里程碑推进：每里程碑完成即验证（ctest/安装/inspect），验证不过不进入下一个。
+3. M5 起按 convention-dsh 安装验证插件；M6 后请用户目视确认 UI（无浏览器控制的既定边界）。
+4. 全部完成后交付：PLAN 勾销 + DETAIL.md + gh 仓库 + 遗留项清单。

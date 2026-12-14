@@ -1,0 +1,23 @@
+# Node / DSH 插件
+node_modules/
+*.log
+*.bak-*
+
+# C++ / CMake 构建产物
+build/
+out/
+cmake-build-*/
+
+# 虚拟机镜像（永不入库）
+*.vhdx
+*.vhd
+*.qcow2
+*.vdi
+*.vmdk
+*.iso
+
+# IDE / 系统杂物
+.vs/
+.idea/
+*.user
+Thumbs.db

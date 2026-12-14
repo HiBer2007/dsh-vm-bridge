@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="候选 A：屏幕与播放三角">
+  <g fill="none" stroke="#4a7fa8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="6.6" width="24" height="16.4" rx="2.5"/>
+    <path d="M18 23v4"/>
+    <path d="M13 27h10"/>
+    <path d="M15.1 11.4 21.7 14.8 15.1 18.2z"/>
+  </g>
+</svg>
