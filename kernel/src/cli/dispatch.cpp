@@ -364,7 +364,12 @@ Json cmd_backend_test(Context& ctx, const Args& args) {
   out["checks"] = std::move(checks);
   out["passed"] = all_ok;
   if (!all_ok) {
-    out["diagnosis"] = out.value("reason", std::string("backend not ready"));
+    if (!backend->implemented()) {
+      out["diagnosis"] =
+          "backend is not implemented in this build (planned milestone M7)";
+    } else {
+      out["diagnosis"] = out.value("reason", std::string("backend not ready"));
+    }
   }
   return out;
 }
@@ -405,16 +410,25 @@ Json cmd_setup(Context& ctx, const Args& args) {
          {{"backend", backend_id}});
   }
 
-  const bool sandbox_only = args.flag("sandbox-only");
+  bool sandbox_only = args.flag("sandbox-only");
   Json warnings = Json::array();
 
   if (!backend->implemented()) {
     warnings.push_back("backend '" + backend_id +
                        "' is not implemented in this build; only availability is reported");
   }
+  std::string availability_reason;
+  if (backend->implemented() && !backend->available(&availability_reason)) {
+    warnings.push_back("backend '" + backend_id + "' is not available on this host: " +
+                       availability_reason);
+  }
   if (!sandbox_only && backend_id == "windows-sandbox") {
+    // The Windows Sandbox backend has no persistent-VM concept, so selecting it
+    // implies sandbox-only mode instead of producing an installation whose
+    // default disposition can never work.
+    sandbox_only = true;
     warnings.push_back(
-        "windows-sandbox can only run sandbox VMs; pass --sandbox-only or pick another backend");
+        "windows-sandbox can only run sandbox VMs; sandbox-only mode was enabled");
   }
 
   ctx.store->meta_set("active_backend", backend_id);
@@ -519,6 +533,7 @@ Json cmd_vm_create(Context& ctx, const Args& args) {
   VmSpec spec;
   spec.name = name;
   spec.preset_id = preset_id;
+  spec.disposition = disposition;
   spec.iso = args.get("iso");
   spec.net = args.get("net", "nat");
   spec.cpu = args.get_int("cpu", 2);
@@ -751,6 +766,12 @@ Json cmd_vm_delete(Context& ctx, const Args& args) {
     }
   }
   ctx.store->vm_delete(vm.id);
+  // A preset-backed VM has its own child disk directory under images\vms\<id>;
+  // the backend destroy above only removes backend-owned state.
+  {
+    std::error_code ignored;
+    std::filesystem::remove_all(ctx.paths.images_dir / "vms" / vm.id, ignored);
+  }
 
   Json out = Json::object();
   out["id"] = vm.id;
@@ -946,6 +967,9 @@ Json cmd_preset_register(Context& ctx, const Args& args, bool seal_from_vm) {
     std::filesystem::create_directories(staging.parent_path(), ec);
     backend->export_disk(ctx.env(), vm.backend_ref, path_to_utf8(staging));
     input.source_path = path_to_utf8(staging);
+    if (input.format.empty() && backend != nullptr) {
+      input.format = backend->export_format();
+    }
   } else {
     input.source_path = args.get("file");
   }
@@ -1082,14 +1106,44 @@ ScreenTarget resolve_screen_target(Context& ctx, const Args& args, const char* o
                                              target.vm.backend,
          {{"vm_id", target.vm.id}, {"backend", target.vm.backend}});
   }
-  if (!backend->implemented() || !backend->supports_screen()) {
+  if (!backend->implemented()) {
+    fail(ErrorCode::NotImplemented,
+         "Backend '" + backend->id() + "' is not implemented yet (planned milestone M7)",
+         {{"backend", backend->id()}, {"vm_id", target.vm.id}, {"milestone", "M7"}});
+  }
+  if (!backend->supports_screen()) {
     fail(ErrorCode::BackendUnsupported,
-         "Backend '" + backend->id() + "' cannot provide a screen or input yet "
-         "(planned milestone M7)",
+         "Backend '" + backend->id() + "' does not provide screen capture or input injection",
          {{"backend", backend->id()},
           {"vm_id", target.vm.id},
-          {"screenshot",
-           screenshot_level_name(backend->capabilities().screenshot)}});
+          {"capabilities", capabilities_to_json(backend->capabilities())}});
+  }
+  target.backend = backend;
+  return target;
+}
+
+ScreenTarget resolve_connect_target(Context& ctx, const Args& args, const char* op) {
+  const std::string id = require_option(args, "id");
+  ScreenTarget target;
+  target.vm = load_vm(ctx, id, op);
+
+  Backend* backend = ctx.registry->find(target.vm.backend);
+  if (backend == nullptr) {
+    fail(ErrorCode::BackendUnsupported,
+         "VM references an unknown backend: " + target.vm.backend,
+         {{"vm_id", target.vm.id}, {"backend", target.vm.backend}});
+  }
+  if (!backend->implemented()) {
+    fail(ErrorCode::NotImplemented,
+         "Backend '" + backend->id() + "' is not implemented yet (planned milestone M7)",
+         {{"backend", backend->id()}, {"vm_id", target.vm.id}, {"milestone", "M7"}});
+  }
+  if (!backend->capabilities().remote_connect) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' has no remote console",
+         {{"backend", backend->id()},
+          {"vm_id", target.vm.id},
+          {"capabilities", capabilities_to_json(backend->capabilities())}});
   }
   target.backend = backend;
   return target;
@@ -1200,7 +1254,7 @@ Json cmd_screen_stream(Context& ctx, const Args& args) {
 }
 
 Json cmd_connect_info(Context& ctx, const Args& args) {
-  const ScreenTarget target = resolve_screen_target(ctx, args, "connect");
+  const ScreenTarget target = resolve_connect_target(ctx, args, "connect");
   gate_privilege(ctx, target.backend, "connect");
 
   Json out = target.backend->connect_info(ctx.env(), target.vm.backend_ref);

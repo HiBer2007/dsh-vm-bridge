@@ -23,6 +23,7 @@ enum class ErrorCode {
   ElevationFailed,
   BackendUnsupported,
   BackendError,
+  BackendUnavailable,
   PresetRequiredFields,
   PresetInUse,
   PresetIntegrityFailed,

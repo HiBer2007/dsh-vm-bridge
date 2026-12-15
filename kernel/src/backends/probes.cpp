@@ -103,33 +103,6 @@ ProbeFn hyperv_probe() {
   };
 }
 
-ProbeFn windows_sandbox_probe() {
-  return [](const BackendEnv&, std::string* reason) {
-    const std::string system_root = probe::environment_utf8(L"SystemRoot");
-    const std::wstring base = system_root.empty() ? L"C:\\Windows"
-                                                  : text::to_wide(system_root);
-    if (probe::file_exists(base + L"\\System32\\WindowsSandbox.exe")) {
-      if (reason != nullptr) reason->clear();
-      return true;
-    }
-    if (reason != nullptr) *reason = "WindowsSandbox.exe is not present on this host";
-    return false;
-  };
-}
-
-ProbeFn qemu_probe() {
-  return [](const BackendEnv&, std::string* reason) {
-    std::wstring found;
-    if (probe::find_executable(L"qemu-system-x86_64", &found) ||
-        probe::program_files_candidate(L"qemu\\qemu-system-x86_64.exe", &found)) {
-      if (reason != nullptr) reason->clear();
-      return true;
-    }
-    if (reason != nullptr) *reason = "qemu-system-x86_64 was not found on PATH or Program Files";
-    return false;
-  };
-}
-
 ProbeFn virtualbox_probe() {
   return [](const BackendEnv&, std::string* reason) {
     std::wstring found;
@@ -183,13 +156,8 @@ std::vector<std::unique_ptr<Backend>> create_backends() {
       "hyperv", std::vector<std::string>{"local", "remote"}, PrivilegeLevel::Admin,
       "Hyper-V WMI and differencing-disk operations require an elevated administrator token",
       hyperv_probe(), "windows", "M7"));
-  backends.push_back(std::make_unique<StubBackend>(
-      "windows-sandbox", std::vector<std::string>{"local"}, PrivilegeLevel::Admin,
-      "Windows Sandbox is launched through an elevated shell", windows_sandbox_probe(),
-      "", "M7"));
-  backends.push_back(std::make_unique<StubBackend>(
-      "qemu", std::vector<std::string>{"local", "remote"}, PrivilegeLevel::None, "",
-      qemu_probe(), "", "M7"));
+  backends.push_back(make_windows_sandbox_backend());
+  backends.push_back(make_qemu_backend());
   backends.push_back(std::make_unique<StubBackend>(
       "virtualbox", std::vector<std::string>{"local"}, PrivilegeLevel::None, "",
       virtualbox_probe(), "", "M7"));

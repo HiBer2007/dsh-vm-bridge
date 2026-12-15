@@ -5,6 +5,7 @@ node_modules/
 
 # C++ / CMake 构建产物
 build/
+build-*/
 out/
 cmake-build-*/
 
@@ -24,4 +25,3 @@ Thumbs.db
 
 # 插件打包的 Kernel 二进制（构建产物，不入库）
 plugin/bin/
-

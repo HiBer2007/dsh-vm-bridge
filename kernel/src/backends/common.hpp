@@ -21,5 +21,7 @@ bool program_files_candidate(const wchar_t* relative, std::wstring* found_path);
 
 // Concrete backend factories (one per platform integration).
 std::unique_ptr<Backend> make_mock_backend();
+std::unique_ptr<Backend> make_windows_sandbox_backend();
+std::unique_ptr<Backend> make_qemu_backend();
 
 }  // namespace vmb

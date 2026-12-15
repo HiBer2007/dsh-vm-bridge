@@ -130,6 +130,7 @@ class MockBackend final : public Backend {
   // The mock backend models a disk as a JSON descriptor so the preset and
   // seeding pipeline can be exercised without a hypervisor.
   bool supports_preset_export() const override { return true; }
+  std::string export_format() const override { return "json"; }
 
   void export_disk(const BackendEnv& env, const std::string& ref,
                    const std::string& target_path_utf8) override {

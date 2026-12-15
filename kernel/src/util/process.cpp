@@ -3,7 +3,9 @@
 #include "util/process.hpp"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -185,6 +187,189 @@ ProcessResult run_process(const std::string& command_line, const std::string& ut
     result.exit_code = static_cast<std::uint32_t>(exit_code);
   }
   return result;
+}
+
+namespace {
+
+struct InheritableFile {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  InheritableFile() = default;
+  InheritableFile(const std::wstring& wide_path, DWORD access, DWORD disposition) {
+    open(wide_path, access, disposition);
+  }
+  void open(const std::wstring& wide_path, DWORD access, DWORD disposition) {
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+    handle = ::CreateFileW(wide_path.c_str(), access,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           &attributes, disposition,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
+  ~InheritableFile() {
+    if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
+  }
+  bool valid() const { return handle != INVALID_HANDLE_VALUE; }
+};
+
+}  // namespace
+
+DetachedSpawn spawn_detached(const std::string& command_line,
+                             const std::string& utf8_cwd,
+                             const std::string& stdout_path,
+                             const std::string& stderr_path) {
+  DetachedSpawn result;
+
+  // A detached child must not inherit the caller's stdout/stderr pipes: tools
+  // such as PowerShell otherwise wait for EOF until the long-lived child exits.
+  // Restrict inheritance to exactly the handles listed below.
+  InheritableFile null_input(L"NUL", GENERIC_READ, OPEN_EXISTING);
+  if (!null_input.valid()) {
+    result.last_error = ::GetLastError();
+    return result;
+  }
+
+  InheritableFile stdout_file;
+  InheritableFile stderr_file;
+  InheritableFile null_output;
+  HANDLE stdout_handle = INVALID_HANDLE_VALUE;
+  HANDLE stderr_handle = INVALID_HANDLE_VALUE;
+  if (!stdout_path.empty()) {
+    stdout_file.open(text::to_wide(stdout_path), GENERIC_WRITE, CREATE_ALWAYS);
+    if (!stdout_file.valid()) {
+      result.last_error = ::GetLastError();
+      return result;
+    }
+    stdout_handle = stdout_file.handle;
+    if (!stderr_path.empty()) {
+      stderr_file.open(text::to_wide(stderr_path), GENERIC_WRITE, CREATE_ALWAYS);
+      if (!stderr_file.valid()) {
+        result.last_error = ::GetLastError();
+        return result;
+      }
+      stderr_handle = stderr_file.handle;
+    } else {
+      stderr_handle = stdout_handle;
+    }
+  } else if (!stderr_path.empty()) {
+    stderr_file.open(text::to_wide(stderr_path), GENERIC_WRITE, CREATE_ALWAYS);
+    if (!stderr_file.valid()) {
+      result.last_error = ::GetLastError();
+      return result;
+    }
+    stderr_handle = stderr_file.handle;
+    stdout_handle = stderr_handle;
+  } else {
+    null_output.open(L"NUL", GENERIC_WRITE, OPEN_EXISTING);
+    if (!null_output.valid()) {
+      result.last_error = ::GetLastError();
+      return result;
+    }
+    stdout_handle = null_output.handle;
+    stderr_handle = null_output.handle;
+  }
+
+  std::vector<HANDLE> inherited{null_input.handle};
+  if (std::find(inherited.begin(), inherited.end(), stdout_handle) == inherited.end()) {
+    inherited.push_back(stdout_handle);
+  }
+  if (std::find(inherited.begin(), inherited.end(), stderr_handle) == inherited.end()) {
+    inherited.push_back(stderr_handle);
+  }
+
+  SIZE_T attribute_size = 0;
+  (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
+  std::vector<unsigned char> attribute_storage(attribute_size);
+  auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+      attribute_storage.data());
+  if (attribute_size == 0 ||
+      ::InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size) == 0) {
+    result.last_error = ::GetLastError();
+    return result;
+  }
+  if (::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited.data(),
+                                  inherited.size() * sizeof(HANDLE), nullptr,
+                                  nullptr) == 0) {
+    result.last_error = ::GetLastError();
+    ::DeleteProcThreadAttributeList(attributes);
+    return result;
+  }
+
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdInput = null_input.handle;
+  startup.StartupInfo.hStdOutput = stdout_handle;
+  startup.StartupInfo.hStdError = stderr_handle;
+  startup.lpAttributeList = attributes;
+
+  PROCESS_INFORMATION process{};
+  std::wstring mutable_command_line = text::to_wide(command_line);
+  const std::wstring working_directory = text::to_wide(utf8_cwd);
+
+  const BOOL created = ::CreateProcessW(
+      nullptr, mutable_command_line.data(), nullptr, nullptr, TRUE,
+      EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP |
+          CREATE_UNICODE_ENVIRONMENT,
+      nullptr, working_directory.empty() ? nullptr : working_directory.c_str(),
+      &startup.StartupInfo, &process);
+  const DWORD create_error = created == 0 ? ::GetLastError() : 0;
+  ::DeleteProcThreadAttributeList(attributes);
+  if (created == 0) {
+    result.last_error = create_error;
+    return result;
+  }
+  result.launched = true;
+  result.pid = process.dwProcessId;
+  ::CloseHandle(process.hThread);
+  ::CloseHandle(process.hProcess);
+  return result;
+}
+
+bool process_alive(std::uint32_t pid) {
+  if (pid == 0) return false;
+  HANDLE handle = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (handle == nullptr) return false;
+  const DWORD waited = ::WaitForSingleObject(handle, 0);
+  ::CloseHandle(handle);
+  return waited == WAIT_TIMEOUT;
+}
+
+bool terminate_process(std::uint32_t pid, int wait_ms) {
+  if (pid == 0) return true;
+  HANDLE handle = ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                FALSE, pid);
+  if (handle == nullptr) {
+    return !process_alive(pid);
+  }
+  bool ok = true;
+  if (::WaitForSingleObject(handle, 0) == WAIT_TIMEOUT) {
+    ok = ::TerminateProcess(handle, 1) != 0;
+    if (ok && wait_ms > 0) {
+      ::WaitForSingleObject(handle, static_cast<DWORD>(wait_ms));
+    }
+  }
+  ::CloseHandle(handle);
+  return ok || !process_alive(pid);
+}
+
+std::vector<std::uint32_t> child_process_ids(std::uint32_t parent_pid) {
+  std::vector<std::uint32_t> children;
+  if (parent_pid == 0) return children;
+  HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return children;
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (::Process32FirstW(snapshot, &entry) != 0) {
+    do {
+      if (entry.th32ParentProcessID == parent_pid && entry.th32ProcessID != parent_pid) {
+        children.push_back(entry.th32ProcessID);
+      }
+    } while (::Process32NextW(snapshot, &entry) != 0);
+  }
+  ::CloseHandle(snapshot);
+  return children;
 }
 
 }  // namespace vmb

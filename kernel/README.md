@@ -16,11 +16,13 @@ plan; this file documents how to build, run and test what exists today.
 | M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
 | M3 | screen capture and input injection: RFB 3.8 client, in-process test RFB server, PNG via WIC | **done** |
 | M4 | `vmbridge mcp` stdio server: 20 tools, purpose enforcement, session scoping | **done** |
-| M5 | DSH plugin host half (tools, projections, delegate elevation) | next |
-| M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | planned |
+| M5 | DSH plugin host half (tools, projections, delegate elevation) | **done** |
+| M6 | DSH plugin client half (six-tab panel, sidebar, i18n, render tests) | **done** |
+| M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **in progress** — QEMU and Windows Sandbox implemented and tested; VirtualBox / VMware / PVE / Hyper-V remain stubs |
 
-Backends other than `mock` currently report availability but refuse operations
-with `NOT_IMPLEMENTED` / `BACKEND_UNSUPPORTED` and name their planned milestone.
+`mock`, `qemu` and `windows-sandbox` are usable backends. The other platform
+backends still report availability and refuse operations with
+`NOT_IMPLEMENTED` / `BACKEND_UNSUPPORTED`, naming their planned milestone.
 
 ## Build
 
@@ -44,15 +46,23 @@ the build directory without installing anything.
 # unit tests (doctest)
 .\build\vmbridge_tests.exe
 
-# CLI contract smoke test (31 checks: JSON shape, exit codes, scoping, sandbox
+# CLI contract smoke test (JSON shape, exit codes, scoping, sandbox
 # rules, privilege gate, UTF-8 argument handling, i18n)
 powershell -NoProfile -File .\tests\smoke.ps1 -Exe .\build\vmbridge.exe
 
-# both, through CTest
+# QEMU backend end-to-end with the fake qemu-img / qemu-system test doubles
+# (FakeDir is <build>\fake-qemu\<Config> with Visual Studio generators)
+powershell -NoProfile -File .\tests\qemu_fake_smoke.ps1 `
+           -Exe .\build\vmbridge.exe -FakeDir .\build\fake-qemu\RelWithDebInfo
+
+# everything, through CTest
 ctest --test-dir build --output-on-failure
 ```
 
-## Command surface (M0)
+With a Visual Studio generator the executable lives under
+`build-vs\RelWithDebInfo`, so run `ctest --test-dir build-vs -C RelWithDebInfo`.
+
+## Command surface
 
 ```
 vmbridge version | help | status
@@ -62,6 +72,7 @@ vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group
 vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <iso|+2h>]
                      [--preset ns:name] [--cpu N] [--mem MB] [--disk GB] [--iso <p>]
                      [--net nat|none] [--tag <t>]... [--backend <id>] [--start]
+                     [--extra <flag>]...   # qemu: whpx, virtio; windows-sandbox: vgpu
 vmbridge vm list [--owner mine|all|<session>] [--state <s>] [--disposition <d>]
                  [--tag <t>] [--text <s>] [--preset ns:name] [--limit N] [--order ...]
 vmbridge vm get|state|configure|delete <id>     # id may also be passed as --id
@@ -107,6 +118,8 @@ images\           VM disks and differencing children
 images\vms\<id>\  per-VM child disks cloned from a preset
 images\presets\   read-only preset images
 images\mock\      mock backend records (one JSON file per VM)
+images\qemu\      per-VM qcow2 disks, vm.json record and qemu.log
+images\windows-sandbox\  per-VM sandbox.wsb, shared\start.cmd and vm.json
 ```
 
 ## Session scoping
@@ -299,29 +312,94 @@ the platform is touched:
 ```
 
 The model inspects `options` and decides how to elevate (`uac-self`, `delegate` in
-DSH mode, or a one-time `group` grant). `vmbridge privilege elevate` itself lands
-in M1; M0 delivers detection, declaration and the structured refusal.
+DSH mode, or a one-time `group` grant). `vmbridge privilege elevate` replays the
+exact refused operation under a real elevated token.
 
 ### Test hooks
 
-Two environment variables exist **only** for automated tests and are documented
-here so they are never mistaken for production features:
+Environment variables used by automated tests and host overrides:
 
 | Variable | Effect |
 |---|---|
 | `VMBRIDGE_MOCK_PRIVILEGE=admin` | mock backend demands an elevated token for every operation |
 | `VMBRIDGE_FAKE_TOKEN=none\|admin` | overrides the probed token level |
+| `VMBRIDGE_QEMU_DIR` | directory containing `qemu-system-x86_64.exe` and `qemu-img.exe`; also lets the fake-QEMU test point the backend at its test doubles |
+| `VMBRIDGE_SANDBOX_EXE` | test-only override for the Windows Sandbox executable path (used by the .wsb unit tests on hosts without the feature) |
 
-Together they exercise the full `PERMISSION_INSUFFICIENT` round-trip on an
+The privilege hooks exercise the full `PERMISSION_INSUFFICIENT` round-trip on an
 already-elevated developer machine, which cannot otherwise reach that branch.
+
+## QEMU backend (M7)
+
+Available when both `qemu-system-x86_64.exe` and `qemu-img.exe` are found (in
+`VMBRIDGE_QEMU_DIR`, on `PATH`, or in `Program Files\qemu`). `backend test`
+reports which half is missing and why.
+
+* **Disks**: each VM without a preset gets `images\qemu\<ref>\disk.qcow2` from
+  `qemu-img create`. A preset creates a qcow2 overlay through
+  `qemu-img create -f qcow2 -F <parent fmt> -b <parent> <child>`; the read-only
+  preset file is never opened for writing.
+* **Process**: `vm start` spawns one detached `qemu-system-x86_64` process per VM
+  with `-display none`, `-monitor none`, `-serial none`, a loopback VNC server
+  (`-vnc 127.0.0.1:<display>`) and a loopback QMP socket
+  (`-qmp tcp:127.0.0.1:<port>,server=on,wait=off`). The record stores the PID,
+  ports and log path; `state` checks the PID so a crashed process becomes `off`.
+  `--extra whpx` requests WHPX, `--extra virtio` selects a virtio disk instead of
+  the default IDE.
+* **Screen / input**: `screen capture`, `screen stream`, `connect info` and
+  `input send` use the same RFB client as every other VNC backend. VNC has no
+  password and is bound to loopback only.
+* **Power**: pause/resume use QMP `stop`/`cont`; shutdown sends ACPI
+  `system_powerdown`; stop/force-stop terminates the process. QMP responses skip
+  asynchronous event lines, and connect retries cover the start-up window.
+* **Presets**: `preset register --from-vm` runs `qemu-img convert -O qcow2`
+  (flattening the backing chain) and records format `qcow2`.
+* **Scope**: local only for now (SSH tunnels for remote QEMU are not implemented).
+
+The QEMU integration test sets `VMBRIDGE_QEMU_DIR` to the `fake-qemu` build
+directory. The test doubles implement the `qemu-img` commands above, serve a real
+RFB screen through the production `TestServer` on the requested VNC port, and
+answer QMP. The test covers create/start/capture/input/pause/resume/shutdown/stop,
+preset sealing, backing-file creation, and delete cleanup without QEMU installed.
+
+## Windows Sandbox backend (M7)
+
+Windows Sandbox has no control API: a sandbox is a `.wsb` file launched by
+`WindowsSandbox.exe`. The backend is therefore a lifecycle adapter, not a
+screen/input backend.
+
+* **Requirements**: Windows Pro/Enterprise/Education with the
+  `Containers-DisposableClientVM` optional feature; Windows 11 Home does not
+  include it. `backend test` reports `WindowsSandbox.exe is not present...` on
+  such hosts. The backend requires an elevated token.
+* **Create**: writes `images\windows-sandbox\<ref>\sandbox.wsb` plus
+  `shared\start.cmd`. The `.wsb` contains `VGpu` (`--extra vgpu` enables it),
+  `Networking` (`--net none` disables it), `MemoryInMB`, read-only
+  `MappedFolders` for the shared folder and, when a preset is used, the preset
+  store directory mapped read-only at `Desktop\presets`, and a `LogonCommand`
+  that runs the start script. Preset images are exposed as files, not booted;
+  `preset_style` is `mapped-dir`.
+* **Power**: start launches `WindowsSandbox.exe <wsb>` and tracks the launcher
+  and its child processes; stop/shutdown terminate them. Pause/resume are
+  refused with `BACKEND_UNSUPPORTED`.
+* **Not available**: screen capture, input injection and remote console all
+  return `BACKEND_UNSUPPORTED` with the capability matrix; the host desktop is
+  where the user interacts with the sandbox window.
+* **Sandbox-only**: `setup --backend windows-sandbox` automatically turns on
+  sandbox-only mode; creating a persistent VM on this backend fails with
+  `SANDBOX_ONLY`.
+
+On hosts without Windows Sandbox the unit tests point `VMBRIDGE_SANDBOX_EXE` at
+a dummy file to exercise `.wsb` generation, configure, preset descriptors and
+destroy without launching a real sandbox.
 
 ## Layout
 
 ```
 src/util/      error codes, argv parser, text/time helpers, SQLite wrapper
 src/core/      paths, i18n, privilege gate, store, session scoping, backend registry
-src/backends/  mock (working), platform probes (declared, refuse operations)
+src/backends/  mock, qemu, windows-sandbox, and platform stubs (probe, refuse)
 src/cli/       command dispatch and the JSON envelope
-tests/         doctest suites + CLI smoke script
+tests/         doctest suites, CLI smoke, fake-QEMU test doubles and smoke
 third_party/   nlohmann/json 3.11.3, doctest 2.4.11, SQLite 3.55.0 (vendored)
 ```

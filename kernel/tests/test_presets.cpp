@@ -352,12 +352,14 @@ TEST_CASE("mock child creation refuses a missing parent") {
       Error);
 }
 
-TEST_CASE("stub backends report that preset export is not implemented yet") {
+TEST_CASE("unimplemented backends report that preset export is not implemented yet") {
   PresetFixture fixture;
   const auto backends = create_backends();
   REQUIRE_FALSE(backends.empty());
   for (const auto& backend : backends) {
-    if (backend->id() == "mock") continue;
+    // Implemented backends each ship their own export path; only the remaining
+    // planned platform stubs must refuse with the milestone marker.
+    if (backend->implemented()) continue;
     CHECK_FALSE(backend->supports_preset_export());
     BackendEnv env{&fixture.paths, fixture.store.get()};
     try {

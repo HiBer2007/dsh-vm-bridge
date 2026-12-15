@@ -18,6 +18,7 @@ const char* error_code_name(ErrorCode code) noexcept {
     case ErrorCode::ElevationFailed: return "ELEVATION_FAILED";
     case ErrorCode::BackendUnsupported: return "BACKEND_UNSUPPORTED";
     case ErrorCode::BackendError: return "BACKEND_ERROR";
+    case ErrorCode::BackendUnavailable: return "BACKEND_UNAVAILABLE";
     case ErrorCode::PresetRequiredFields: return "PRESET_REQUIRED_FIELDS";
     case ErrorCode::PresetInUse: return "PRESET_IN_USE";
     case ErrorCode::PresetIntegrityFailed: return "PRESET_INTEGRITY_FAILED";
@@ -46,6 +47,7 @@ std::optional<ErrorCode> error_code_from_name(const std::string& name) noexcept 
       ErrorCode::ElevationFailed,
       ErrorCode::BackendUnsupported,
       ErrorCode::BackendError,
+      ErrorCode::BackendUnavailable,
       ErrorCode::PresetRequiredFields,
       ErrorCode::PresetInUse,
       ErrorCode::PresetIntegrityFailed,

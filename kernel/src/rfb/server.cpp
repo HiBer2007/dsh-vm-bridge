@@ -78,7 +78,7 @@ TestServer::TestServer(int width, int height, int frames_to_serve, std::uint8_t 
 
 TestServer::~TestServer() { stop(); }
 
-void TestServer::start() {
+void TestServer::start(int requested_port) {
   ensure_winsock();
 
   impl_->listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -89,7 +89,7 @@ void TestServer::start() {
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
-  address.sin_port = 0;  // let the OS pick
+  address.sin_port = ::htons(static_cast<u_short>(requested_port));
   if (::bind(impl_->listen_socket, reinterpret_cast<sockaddr*>(&address),
              sizeof(address)) == SOCKET_ERROR) {
     fail(ErrorCode::Internal, "Test RFB server could not bind");
@@ -125,30 +125,36 @@ void TestServer::stop() {
 }
 
 void TestServer::run() {
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(impl_->listen_socket, &read_set);
-  timeval timeout{};
-  timeout.tv_sec = 0;
-  timeout.tv_usec = 100 * 1000;
-  const int ready = ::select(0, &read_set, nullptr, nullptr, &timeout);
-  if (ready <= 0 || stopping_) return;
+  while (!stopping_) {
+    fd_set read_set;
+    FD_ZERO(&read_set);
+    FD_SET(impl_->listen_socket, &read_set);
+    timeval timeout{};
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 100 * 1000;
+    const int ready = ::select(0, &read_set, nullptr, nullptr, &timeout);
+    if (stopping_) break;
+    if (ready <= 0) continue;
 
-  SOCKET client = ::accept(impl_->listen_socket, nullptr, nullptr);
-  if (client == INVALID_SOCKET) return;
-  impl_->client_socket = client;
-  client_connected_ = true;
+    SOCKET client = ::accept(impl_->listen_socket, nullptr, nullptr);
+    if (client == INVALID_SOCKET) {
+      if (stopping_) break;
+      continue;
+    }
+    impl_->client_socket = client;
+    client_connected_ = true;
 
-  try {
-    serve_client(client);
-  } catch (const Error&) {
-    // A test server must never propagate: the client already saw the failure.
-  } catch (...) {
+    try {
+      serve_client(client);
+    } catch (const Error&) {
+      // A test server must never propagate: the client already saw the failure.
+    } catch (...) {
+    }
+
+    ::shutdown(client, SD_BOTH);
+    ::closesocket(client);
+    impl_->client_socket = INVALID_SOCKET;
   }
-
-  ::shutdown(client, SD_BOTH);
-  ::closesocket(client);
-  impl_->client_socket = INVALID_SOCKET;
 }
 
 void TestServer::serve_client(std::uintptr_t socket_handle) {

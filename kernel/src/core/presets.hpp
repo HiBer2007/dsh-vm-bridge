@@ -12,7 +12,7 @@
 
 namespace vmb {
 
-class Paths;
+struct Paths;
 
 // Everything a caller must supply to register a preset disk. `source_path` is
 // the image to import (or the freshly exported disk when sealing a VM).

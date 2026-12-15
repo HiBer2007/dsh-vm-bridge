@@ -24,7 +24,9 @@ class TestServer {
   TestServer(const TestServer&) = delete;
   TestServer& operator=(const TestServer&) = delete;
 
-  void start();
+  // `requested_port` 0 lets the OS pick a port; a fixed port is used by the
+  // fake-QEMU integration test which has to listen on QEMU's VNC display port.
+  void start(int requested_port = 0);
   void stop();
 
   int port() const { return port_; }

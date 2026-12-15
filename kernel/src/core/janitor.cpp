@@ -2,6 +2,7 @@
 // Copyright (C) 2026 HiBer2007
 #include "core/janitor.hpp"
 
+#include <filesystem>
 #include <vector>
 
 #include "core/backends.hpp"
@@ -72,6 +73,8 @@ SweepOutcome sweep_expired(Context& ctx, bool dry_run) {
     }
 
     if (error_text.empty()) {
+      std::error_code ignored;
+      std::filesystem::remove_all(ctx.paths.images_dir / "vms" / vm.id, ignored);
       ctx.store->vm_delete(vm.id);
       ++outcome.destroyed;
       detail["action"] = "destroyed";

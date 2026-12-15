@@ -53,6 +53,10 @@ function resolveKernelPath(config) {
   }
   candidates.push(path.join(PLUGIN_DIR, 'bin', 'vmbridge.exe'))
   candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build', 'vmbridge.exe'))
+  candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build', 'RelWithDebInfo', 'vmbridge.exe'))
+  candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build', 'Release', 'vmbridge.exe'))
+  candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build-vs', 'RelWithDebInfo', 'vmbridge.exe'))
+  candidates.push(path.join(PLUGIN_DIR, '..', 'kernel', 'build-vs', 'Release', 'vmbridge.exe'))
   for (const candidate of candidates) {
     try {
       if (fs.statSync(candidate).isFile()) return candidate

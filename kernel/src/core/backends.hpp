@@ -13,7 +13,7 @@
 
 namespace vmb {
 
-class Paths;
+struct Paths;
 class Store;
 
 enum class ScreenshotLevel { None = 0, Low = 1, Full = 2 };
@@ -41,6 +41,7 @@ Json capabilities_to_json(const Capabilities& capabilities);
 struct VmSpec {
   std::string name;
   std::string preset_id;
+  std::string disposition = "persistent";  // sandbox | persistent
   std::string iso;
   std::string net = "nat";
   int cpu = 2;
@@ -133,6 +134,10 @@ class Backend {
   // Sealing a VM into a preset needs a real disk export; differencing clones
   // are how every preset is turned into a writable VM.
   virtual bool supports_preset_export() const { return false; }
+
+  // Format recorded when a VM disk is sealed into a preset without an explicit
+  // `--format` (QEMU exports qcow2, mock a JSON descriptor, ...).
+  virtual std::string export_format() const { return "raw"; }
 
   virtual void export_disk(const BackendEnv& env, const std::string& ref,
                            const std::string& target_path_utf8);

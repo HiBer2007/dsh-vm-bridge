@@ -63,6 +63,8 @@ set(VMB_SOURCES
   src/core/backends.cpp
   src/backends/probe_util.cpp
   src/backends/mock.cpp
+  src/backends/windows_sandbox.cpp
+  src/backends/qemu.cpp
   src/backends/probes.cpp
   src/mcp/tools.cpp
   src/mcp/server.cpp
@@ -109,7 +111,10 @@ add_executable(vmbridge_tests
   tests/test_presets.cpp
   tests/test_rfb.cpp
   tests/test_mcp.cpp
-  tests/test_mock_backend.cpp)
+  tests/test_mock_backend.cpp
+  tests/test_windows_sandbox.cpp
+  tests/test_qemu.cpp
+  tests/test_process.cpp)
 target_link_libraries(vmbridge_tests PRIVATE vmb_core)
 add_test(NAME unit COMMAND vmbridge_tests)
 
@@ -118,6 +123,26 @@ if(WIN32)
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass
             -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.ps1
             -Exe $<TARGET_FILE:vmbridge>)
+
+  # Test doubles for QEMU so the backend's process handling, RFB capture/input
+  # and QMP pause/resume can be verified without QEMU installed.
+  add_executable(fake_qemu_img tests/fake_qemu/fake_qemu_img.cpp)
+  target_link_libraries(fake_qemu_img PRIVATE vmb_core)
+  set_target_properties(fake_qemu_img PROPERTIES
+    OUTPUT_NAME "qemu-img"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-qemu/$<CONFIG>")
+
+  add_executable(fake_qemu_system tests/fake_qemu/fake_qemu_system.cpp)
+  target_link_libraries(fake_qemu_system PRIVATE vmb_core)
+  set_target_properties(fake_qemu_system PROPERTIES
+    OUTPUT_NAME "qemu-system-x86_64"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-qemu/$<CONFIG>")
+
+  add_test(NAME qemu_fake_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu_fake_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>
+            -FakeDir $<TARGET_FILE_DIR:fake_qemu_system>)
 endif()
 
 # The MCP server is exercised by a real stdio client (Node is present wherever the
