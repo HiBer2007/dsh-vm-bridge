@@ -18,11 +18,12 @@ plan; this file documents how to build, run and test what exists today.
 | M4 | `vmbridge mcp` stdio server: 20 tools, purpose enforcement, session scoping | **done** |
 | M5 | DSH plugin host half (tools, projections, delegate elevation) | **done** |
 | M6 | DSH plugin client half (six-tab panel, sidebar, i18n, render tests) | **done** |
-| M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **in progress** — QEMU and Windows Sandbox implemented and tested; VirtualBox / VMware / PVE / Hyper-V remain stubs |
+| M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **done** — all seven backends implemented; VMware/QEMU/VirtualBox tested on real installations, PVE tested against a fake HTTPS API + VNC-over-WebSocket server, Hyper-V untested on a Home host without `vmms` |
 
-`mock`, `qemu` and `windows-sandbox` are usable backends. The other platform
-backends still report availability and refuse operations with
-`NOT_IMPLEMENTED` / `BACKEND_UNSUPPORTED`, naming their planned milestone.
+All registered backends are real implementations. Capabilities are still
+declared honestly: for example Hyper-V exposes no screen/input and VirtualBox
+exposes keyboard input only (mouse injection needs its optional VNC extension
+pack or Guest Additions).
 
 ## Build
 
@@ -50,10 +51,10 @@ the build directory without installing anything.
 # rules, privilege gate, UTF-8 argument handling, i18n)
 powershell -NoProfile -File .\tests\smoke.ps1 -Exe .\build\vmbridge.exe
 
-# QEMU backend end-to-end with the fake qemu-img / qemu-system test doubles
+# QEMU backend with fake qemu-img / qemu-system test doubles
 # (FakeDir is <build>\fake-qemu\<Config> with Visual Studio generators)
 powershell -NoProfile -File .\tests\qemu_fake_smoke.ps1 `
-           -Exe .\build\vmbridge.exe -FakeDir .\build\fake-qemu\RelWithDebInfo
+            -Exe .\build\vmbridge.exe -FakeDir .\build\fake-qemu\RelWithDebInfo
 
 # everything, through CTest
 ctest --test-dir build --output-on-failure
@@ -61,18 +62,42 @@ ctest --test-dir build --output-on-failure
 
 With a Visual Studio generator the executable lives under
 `build-vs\RelWithDebInfo`, so run `ctest --test-dir build-vs -C RelWithDebInfo`.
+CTest also runs these integration tests (each real-backend test exits 0 with
+`SKIP` when its product is not installed):
+
+| CTest name | What it exercises |
+|---|---|
+| `unit` | doctest suites, including VMX generation and the RFB transport/pixel-format tests |
+| `cli_smoke` | CLI JSON envelope, scoping, sandbox rules, privilege gate, i18n |
+| `qemu_fake_smoke` | QEMU backend against the in-repo fake `qemu-system`/`qemu-img` |
+| `qemu_real_smoke` | real QEMU: create/start/RFB screenshot/input/QMP pause-resume/stop/delete, qcow2 seal + backing-file sandbox |
+| `vmware_smoke` | real VMware Workstation: VMX create/configure/start/RFB capture/input/pause/stop, VMDK export + child copy |
+| `virtualbox_smoke` | real VirtualBox: VBoxManage create/configure/start, `screenshotpng` + WIC decode, keyboard scancodes, pause/stop, VDI export + differencing child |
+| `pve_fake_smoke` | PVE HTTPS/API REST lifecycle, configure/resize, noVNC URL, RFB-over-WebSocket capture/input, preset refusal |
+| `mcp_client` | real stdio MCP client round-trip |
+
+`qemu_real_smoke` auto-detects `VMBRIDGE_QEMU_DIR`, `C:\msys64\ucrt64\bin`,
+`C:\msys64\mingw64\bin`, `C:\Program Files\qemu` and `PATH`. `pve_fake_smoke`
+needs Node.js (the fake server is dependency-free) and `virtualbox_smoke` needs
+the installed VirtualBox (7.2.24 was used for the recorded run).
 
 ## Command surface
 
 ```
 vmbridge version | help | status
 vmbridge setup --backend <id> [--sandbox-only] [--endpoint <url>] [--max-ttl-hours <n>]
+               [--token <PVE API token>] [--node <node>] [--storage <storage>]
+               [--bridge <bridge>] [--insecure]
 vmbridge backend list|status|test [--backend <id>] [--available-only]
 vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group [--dry-run]
 vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <iso|+2h>]
                      [--preset ns:name] [--cpu N] [--mem MB] [--disk GB] [--iso <p>]
                      [--net nat|none] [--tag <t>]... [--backend <id>] [--start]
-                     [--extra <flag>]...   # qemu: whpx, virtio; windows-sandbox: vgpu
+                     [--extra <flag|key=value>]...
+                     # qemu: whpx, virtio | windows-sandbox: vgpu
+                     # vmware: guest_os=..., vhv | virtualbox: ostype=...
+                     # hyperv: gen2, switch=..., guest_os=...
+                     # pve: node=..., storage=..., bridge=..., ostype=..., template=<vmid>
 vmbridge vm list [--owner mine|all|<session>] [--state <s>] [--disposition <d>]
                  [--tag <t>] [--text <s>] [--preset ns:name] [--limit N] [--order ...]
 vmbridge vm get|state|configure|delete <id>     # id may also be passed as --id
@@ -119,6 +144,10 @@ images\vms\<id>\  per-VM child disks cloned from a preset
 images\presets\   read-only preset images
 images\mock\      mock backend records (one JSON file per VM)
 images\qemu\      per-VM qcow2 disks, vm.json record and qemu.log
+images\vmware\    per-VM VMX, VMDK and vm.json record
+images\vbox\      per-VM VBox folder, VDI and vm.json record
+images\hyperv\    per-VM VHDX, vm.json record, copied presets/children if any
+images\pve\       per-VM vm.json record (node/vmid and last known state)
 images\windows-sandbox\  per-VM sandbox.wsb, shared\start.cmd and vm.json
 ```
 
@@ -324,6 +353,9 @@ Environment variables used by automated tests and host overrides:
 | `VMBRIDGE_MOCK_PRIVILEGE=admin` | mock backend demands an elevated token for every operation |
 | `VMBRIDGE_FAKE_TOKEN=none\|admin` | overrides the probed token level |
 | `VMBRIDGE_QEMU_DIR` | directory containing `qemu-system-x86_64.exe` and `qemu-img.exe`; also lets the fake-QEMU test point the backend at its test doubles |
+| `VMBRIDGE_VBOX_DIR` | directory containing `VBoxManage.exe` (defaults to `Program Files\Oracle\VirtualBox` or `PATH`) |
+| `VMBRIDGE_POWERSHELL` | overrides the PowerShell executable used by the Hyper-V backend (test hook / custom host) |
+| `VMBRIDGE_PVE_TOKEN` | fallback PVE API token when no DPAPI-stored token is present (kept out of config files) |
 | `VMBRIDGE_SANDBOX_EXE` | test-only override for the Windows Sandbox executable path (used by the .wsb unit tests on hosts without the feature) |
 
 The privilege hooks exercise the full `PERMISSION_INSUFFICIENT` round-trip on an
@@ -340,10 +372,13 @@ reports which half is missing and why.
   `qemu-img create -f qcow2 -F <parent fmt> -b <parent> <child>`; the read-only
   preset file is never opened for writing.
 * **Process**: `vm start` spawns one detached `qemu-system-x86_64` process per VM
-  with `-display none`, `-monitor none`, `-serial none`, a loopback VNC server
+  with `-monitor none`, `-serial none`, a loopback VNC server
   (`-vnc 127.0.0.1:<display>`) and a loopback QMP socket
   (`-qmp tcp:127.0.0.1:<port>,server=on,wait=off`). The record stores the PID,
   ports and log path; `state` checks the PID so a crashed process becomes `off`.
+  No `-display none` is added: `-vnc` is itself a QEMU display backend, and
+  combining it with `-display none` suppresses framebuffer updates on real
+  QEMU (the 11.1.4 test run showed this).
   `--extra whpx` requests WHPX, `--extra virtio` selects a virtio disk instead of
   the default IDE.
 * **Screen / input**: `screen capture`, `screen stream`, `connect info` and
@@ -356,11 +391,142 @@ reports which half is missing and why.
   (flattening the backing chain) and records format `qcow2`.
 * **Scope**: local only for now (SSH tunnels for remote QEMU are not implemented).
 
-The QEMU integration test sets `VMBRIDGE_QEMU_DIR` to the `fake-qemu` build
-directory. The test doubles implement the `qemu-img` commands above, serve a real
-RFB screen through the production `TestServer` on the requested VNC port, and
-answer QMP. The test covers create/start/capture/input/pause/resume/shutdown/stop,
-preset sealing, backing-file creation, and delete cleanup without QEMU installed.
+Two QEMU integration tests exist. `qemu_fake_smoke` sets `VMBRIDGE_QEMU_DIR` to
+the `fake-qemu` build directory; the test doubles implement the `qemu-img`
+commands above, serve a real RFB screen through the production `TestServer` on
+the requested VNC port, and answer QMP. `qemu_real_smoke` runs against the
+actual `qemu-system-x86_64` and `qemu-img`; the recorded run used **QEMU 11.1.4**
+installed from the Tsinghua TUNA MSYS2 mirror at `C:\msys64\ucrt64\bin`. It
+covered create/start/RFB screenshot/input/QMP pause-resume/stop/delete and
+qcow2 preset sealing + backing-file sandbox creation.
+
+> RFB note: the client sends the `red_max`/`green_max`/`blue_max` fields in
+> network byte order. An earlier little-endian layout was tolerated by VMware's
+> VNC server but made real QEMU never send a framebuffer update; it was fixed
+> while testing QEMU 11.1.4 and is now exercised by the real-QEMU test.
+
+## VMware Workstation backend (M7)
+
+Available when `vmrun.exe` and `vmware-vdiskmanager.exe` are installed
+(`Program Files (x86)\VMware\VMware Workstation` or `PATH`). Tested against
+**VMware Workstation 17.6.4** on Windows 11 26200.
+
+* **Create/configure**: generates a headless VMX (`gui.exitOnCLIHLT`, SCSI disk,
+  ISO on `ide1:0`, NAT or no NIC) and creates the VMDK through
+  `vmware-vdiskmanager -c -t 0`. `--extra guest_os=<id>` sets `guestOS`
+  (default `other-64`); `--extra vhv` enables nested virtualization.
+* **VNC**: the VMX enables the built-in VNC server on `127.0.0.1` with a free
+  loopback port; screen capture and input use the shared RFB client.
+* **Power**: `vmrun start nogui`, `stop soft`/`stop hard`, `pause`,
+  `unpause`, `reset`; state comes from `vmrun list` and the VMX/record.
+* **Presets**: `preset register --from-vm` stops the VM, copies the VMDK into the
+  read-only preset store (format `vmdk`) and records the SHA-256. A sandbox from
+  a preset gets an independent writable copy via `vmware-vdiskmanager -r -t 0`
+  (honestly `preset_style: copied-disk`, not a linked clone).
+* **Test evidence**: `vmware_smoke.ps1` runs create -> configure ->
+  start -> loopback VNC connect -> 720x400 RFB PNG capture -> input ->
+  pause/resume/stop -> seal preset -> sandbox from preset -> delete on the real
+  installation.
+
+## VirtualBox backend (M7)
+
+Available when `VBoxManage.exe` is installed (`VMBRIDGE_VBOX_DIR`,
+`C:\Program Files\Oracle\VirtualBox` or `PATH`). Tested against **VirtualBox
+7.2.24r175303**, installed silently from the signed Oracle installer fetched
+from the Tsinghua TUNA mirror.
+
+* **Create/configure**: `createvm --basefolder ... --ostype ... --register`,
+  `createmedium disk --format VDI`, `storagectl`/`storageattach`,
+  `modifyvm --memory ... --cpus ... --nic1 nat|none`. `--extra ostype=<VBox ID>`
+  selects the guest type (for example `Windows11_64`).
+* **Power/state**: `startvm --type headless`, `controlvm pause/resume/poweroff/
+  acpipowerbutton`, `showvminfo --machinereadable` for the state. Child processes
+  are tracked and stopped.
+* **Screen**: `controlvm <vm> screenshotpng <file>` writes a PNG; the kernel
+  decodes it with WIC (`util::png::read_png`) into the same BGRA frame used by
+  every other backend. This needs no extension pack.
+* **Input**: `keyboardputstring` for text and `keyboardputscancode` for named
+  keys/combos (US scancode set 1, including modifiers and extended keys).
+  VirtualBox 7.2.24 does **not** bundle the VRDE VNC extension (the test install
+  reported `No extension pack by the name 'VNC'`), and `VBoxManage controlvm`
+  has no mouse injection command. Therefore the backend declares
+  `input: keyboard` and `remote_connect: false`; mouse events and `connect info`
+  return `BACKEND_UNSUPPORTED` with the capability explanation.
+* **Presets**: `preset register --from-vm` uses `clonemedium ... --format VDI`,
+  copies the result to the preset store and runs `internalcommands sethduuid`
+  on the exported file so the preset is a distinct medium. A preset-backed VM is
+  created with `createmedium disk --diffparent <preset.vdi> --format VDI`
+  (`preset_style: diff-medium`); the preset VDI is never attached writable.
+  VM deletion uses `unregistervm --delete`; VirtualBox prunes unreferenced
+  media from its registry during refresh.
+* **Test evidence**: `virtualbox_smoke.ps1` runs create/configure/start ->
+  `screenshotpng` capture + WIC decode -> keyboard text/key/combo -> explicit
+  mouse/remote refusals -> pause/resume/stop -> seal preset -> differencing child
+  start/capture -> delete/unregister.
+
+## Proxmox VE backend (M7)
+
+No PVE cluster is available on this workstation; the backend was exercised
+against `tests/pve_fake_server.mjs`, a dependency-free Node server implementing
+the PVE REST calls used below plus an RFB 3.8 server tunnelled over WebSocket.
+
+* **Configuration**: `setup --backend pve --endpoint https://host:8006 --token
+  '<user>@<realm>!<tokenid>=<secret>' [--node ...] [--storage ...] [--bridge ...]
+  [--insecure]`. The endpoint/node/storage/bridge go to the `meta` table; the
+  token is encrypted with Windows DPAPI (current-user scope) in
+  `<config_dir>\credentials.dat`. `VMBRIDGE_PVE_TOKEN` is a fallback for
+  ephemeral environments. `--insecure` accepts self-signed PVE certificates and
+  is intentionally opt-in.
+* **API**: WinHTTP with `Authorization: PVEAPIToken=...`. Supports
+  `GET /nodes`, `GET /cluster/nextid`, `POST /nodes/<node>/qemu`,
+  `GET .../status/current`, `POST .../status/{start,stop,shutdown,suspend,resume}`,
+  `PUT .../config`, `POST .../resize` (grow only), `DELETE .../qemu/<vmid>`,
+  task polling (`GET /nodes/<node>/tasks/<upid>/status`) and
+  `POST .../vncproxy`. A VM can also be cloned from an existing PVE template
+  with `--extra template=<template-vmid>`.
+* **Screen/input**: `vncproxy` returns a one-shot ticket and port; the RFB 3.8
+  client is attached to a `WinHTTP` WebSocket transport (binary frames,
+  `Sec-WebSocket-Protocol: binary`) via the new `rfb::Transport` seam. The same
+  RFB capture and input code is therefore used as for QEMU/VMware. (WinHTTP
+  WebSocket APIs require Windows 8/Server 2012 or newer.)
+* **Connect info**: returns `kind: novnc` and the Proxmox web-UI console URL
+  (`?console=kvm&novnc=1&vmid=...&node=...`); the user signs in to the PVE UI
+  for the browser console, while the kernel uses the API token.
+* **Presets**: local preset image files are not supported; capabilities declare
+  `sandbox_disks: false`, `preset_style: none`, and an attempt to create a VM
+  with a local `--preset` fails with `BACKEND_UNSUPPORTED` before touching the
+  API. PVE storage-native linked clones from a template are supported through
+  `--extra template=<vmid>`.
+* **Test evidence**: `pve_fake_smoke.ps1` asserts token encryption, setup,
+  backend test/capabilities, create, configure/resize, start, noVNC URL, RFB
+  PNG capture over WebSocket, input, suspend/resume state mapping, shutdown,
+  delete, and local-preset refusal. A live PVE cluster was not available for
+  an end-to-end validation.
+
+## Hyper-V backend (M7)
+
+Available on a Windows host with the Hyper-V PowerShell module and a running
+`vmms`, or with a configured remote endpoint (`setup --backend hyperv --endpoint
+<host>` uses PowerShell Remoting / `Invoke-Command`). On this workstation
+(Windows 11 Home 26200) there is no Hyper-V module or `vmms`, so only static
+review and the unavailable-diagnostic path were exercised here.
+
+* **Create**: `New-VM`, optional `New-VHD`/`Set-VM`/`Set-VMFirmware` for
+  generation 2 (`--extra gen2`), `Add-VMHardDiskDrive`, `Add-VMNetworkAdapter`.
+  `--extra switch=<name>` selects a virtual switch, `--extra guest_os=<name>`
+  is stored as a note.
+* **Configure**: stopped-VM changes via `Set-VM`/`Set-VMHardDiskDrive`; disk
+  growth only, restarting a stopped VM where required.
+* **Power/state**: `Start-VM`, `Stop-VM`, `Resume-VM`, `Pause-VM`, `Save-VM`,
+  `Remove-VM`; state read from `Get-VM`. Every script is wrapped in
+  try/catch and returns one JSON object; stdout/stderr are drained concurrently.
+* **Disks**: VHDX files live under `images\hyperv\<ref>`; presets are exposed as
+  read-only VHDX and children are built with `New-VHD -ParentPath`. Remote mode's
+  PowerShell remoting wrapper is implemented but not validated on a live host;
+  disk paths in that mode must be valid on the remote machine.
+* **Capabilities**: `screenshot: none`, `input: none` (Hyper-V offers no native
+  arbitrary-guest framebuffer/keyboard API here), `remote_connect: true` returning
+  `kind: vmconnect`; requires an elevated token for local operations.
 
 ## Windows Sandbox backend (M7)
 
@@ -398,8 +564,8 @@ destroy without launching a real sandbox.
 ```
 src/util/      error codes, argv parser, text/time helpers, SQLite wrapper
 src/core/      paths, i18n, privilege gate, store, session scoping, backend registry
-src/backends/  mock, qemu, windows-sandbox, and platform stubs (probe, refuse)
+src/backends/  mock, hyperv, vmware, virtualbox, pve, qemu, windows-sandbox, shared vnc/rfb helpers
 src/cli/       command dispatch and the JSON envelope
-tests/         doctest suites, CLI smoke, fake-QEMU test doubles and smoke
+tests/         doctest suites, CLI smoke, fake-QEMU + fake-PVE servers, real VMware/QEMU/VirtualBox smokes
 third_party/   nlohmann/json 3.11.3, doctest 2.4.11, SQLite 3.55.0 (vendored)
 ```

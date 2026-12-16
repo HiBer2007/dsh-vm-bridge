@@ -34,6 +34,7 @@
 #include "mcp/server.hpp"
 #include "rfb/client.hpp"
 #include "util/args.hpp"
+#include "util/credentials.hpp"
 #include "util/error.hpp"
 #include "util/png.hpp"
 #include "util/process.hpp"
@@ -410,6 +411,27 @@ Json cmd_setup(Context& ctx, const Args& args) {
          {{"backend", backend_id}});
   }
 
+  // Connection settings are written first so `available` can judge the backend
+  // this setup is configuring (for example a PVE endpoint with no local daemon).
+  if (const auto endpoint = args.maybe("endpoint"); endpoint && !endpoint->empty()) {
+    ctx.store->meta_set(backend_id + ".endpoint", *endpoint);
+  }
+  if (const auto token = args.maybe("token"); token && !token->empty()) {
+    std::string credential_error;
+    if (!credentials::save(ctx.paths, backend_id + ".token", *token, &credential_error)) {
+      fail(ErrorCode::Internal, "Cannot store the backend token: " + credential_error,
+           {{"backend", backend_id}, {"key", backend_id + ".token"}});
+    }
+  }
+  for (const char* key : {"node", "storage", "bridge"}) {
+    if (const auto value = args.maybe(key); value && !value->empty()) {
+      ctx.store->meta_set(backend_id + "." + key, *value);
+    }
+  }
+  if (args.has("insecure") || args.flag("insecure")) {
+    ctx.store->meta_set(backend_id + ".insecure", args.flag("insecure") ? "1" : "0");
+  }
+
   bool sandbox_only = args.flag("sandbox-only");
   Json warnings = Json::array();
 
@@ -434,9 +456,6 @@ Json cmd_setup(Context& ctx, const Args& args) {
   ctx.store->meta_set("active_backend", backend_id);
   ctx.store->meta_set("sandbox_only", sandbox_only ? "1" : "0");
   ctx.store->meta_set("setup_at", ctx.store->now());
-  if (const auto endpoint = args.maybe("endpoint"); endpoint && !endpoint->empty()) {
-    ctx.store->meta_set(backend_id + ".endpoint", *endpoint);
-  }
   const std::string max_ttl = args.get("max-ttl-hours");
   if (!max_ttl.empty()) ctx.store->meta_set("sandbox_max_ttl_hours", max_ttl);
 
@@ -543,7 +562,29 @@ Json cmd_vm_create(Context& ctx, const Args& args) {
     fail(ErrorCode::InvalidArgument, "--cpu, --mem and --disk must be positive",
          {{"cpu", spec.cpu}, {"mem_mb", spec.mem_mb}, {"disk_gb", spec.disk_gb}});
   }
-  for (const auto& key : args.all("extra")) spec.extra[key] = true;
+  for (const auto& token : args.all("extra")) {
+    const std::size_t equals = token.find('=');
+    if (equals == std::string::npos) {
+      if (token.empty()) {
+        fail(ErrorCode::InvalidArgument, "--extra needs a key", {{"option", "extra"}});
+      }
+      spec.extra[token] = true;
+      continue;
+    }
+    const std::string key = token.substr(0, equals);
+    const std::string value = token.substr(equals + 1);
+    if (key.empty()) {
+      fail(ErrorCode::InvalidArgument, "--extra needs a key before '='",
+           {{"option", "extra"}, {"value", token}});
+    }
+    if (value == "true") {
+      spec.extra[key] = true;
+    } else if (value == "false") {
+      spec.extra[key] = false;
+    } else {
+      spec.extra[key] = value;
+    }
+  }
 
   Json privileges = privilege_snapshot(ctx.token, required);
   Json audit_args = Json::object();

@@ -22,7 +22,7 @@ constexpr int kUpdateTimeoutMs = 15000;
 // With red/green/blue at shifts 16/8/0 the raw bytes land as B,G,R,X — exactly
 // the BGRA layout ScreenFrame uses, so copies need no swizzling.
 const unsigned char kPixelFormat[16] = {
-    32, 24, 0, 1, 255, 0, 255, 0, 255, 0, 16, 8, 0, 0, 0, 0,
+    32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
 };
 
 void put_u16(std::vector<unsigned char>& out, std::uint16_t value) {
@@ -40,7 +40,7 @@ void put_u32(std::vector<unsigned char>& out, std::uint32_t value) {
 }  // namespace
 
 struct Client::Impl {
-  Socket socket;
+  std::unique_ptr<Transport> transport;
 };
 
 Client::Client() : impl_(std::make_unique<Impl>()) {}
@@ -48,17 +48,25 @@ Client::Client() : impl_(std::make_unique<Impl>()) {}
 Client::~Client() = default;
 
 void Client::connect(const std::string& host, int port, int timeout_ms) {
-  impl_->socket.connect_to(host, port, timeout_ms);
+  auto socket = std::make_unique<Socket>();
+  socket->connect_to(host, port, timeout_ms);
+  impl_->transport = std::move(socket);
 }
 
-bool Client::connected() const { return impl_->socket.valid(); }
+void Client::attach(std::unique_ptr<Transport> transport) {
+  impl_->transport = std::move(transport);
+}
+
+bool Client::connected() const {
+  return impl_->transport != nullptr && impl_->transport->valid();
+}
 
 void Client::send_bytes(const void* data, std::size_t size) {
-  impl_->socket.send_all(data, size);
+  impl_->transport->send_all(data, size);
 }
 
 void Client::recv_bytes(void* data, std::size_t size) {
-  impl_->socket.recv_all(data, size);
+  impl_->transport->recv_all(data, size);
 }
 
 std::uint16_t Client::recv_u16() {
@@ -85,7 +93,7 @@ void Client::handshake() {
   send_bytes(greeting, sizeof(greeting) - 1);
 
   char version[13] = {};
-  impl_->socket.recv_all(version, 12);
+  impl_->transport->recv_all(version, 12);
 
   int major = 3;
   int minor = 8;
@@ -344,6 +352,8 @@ void Client::send_combo(const std::string& combo) {
   for (auto it = modifiers.rbegin(); it != modifiers.rend(); ++it) key(*it, false);
 }
 
-void Client::close() { impl_->socket.close(); }
+void Client::close() {
+  if (impl_->transport != nullptr) impl_->transport->close();
+}
 
 }  // namespace vmb::rfb

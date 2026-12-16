@@ -107,6 +107,20 @@ std::vector<std::string> argv_from_params(const Json& params,
       }
       continue;
     }
+    if (flag == "--extra" && value.is_object()) {
+      for (const auto& [extra_key, extra_value] : value.items()) {
+        if (extra_value.is_null()) continue;
+        tokens.push_back(flag);
+        if (extra_value.is_boolean()) {
+          tokens.push_back(extra_value.get<bool>() ? extra_key : extra_key + "=false");
+        } else {
+          tokens.push_back(extra_key + "=" +
+                           (extra_value.is_string() ? extra_value.get<std::string>()
+                                                    : extra_value.dump()));
+        }
+      }
+      continue;
+    }
     tokens.push_back(flag);
     tokens.push_back(value.is_string() ? value.get<std::string>() : value.dump());
   }
@@ -171,6 +185,15 @@ const std::vector<ToolSpec>& catalog() {
                                    "Override the active backend for this VM."}}},
                  {"start", Json{{"type", "boolean"},
                                 {"description", "Start the VM right after creating it."}}},
+                 {"extra", Json{{"type", "object"},
+                                {"additionalProperties",
+                                 Json{{"type", Json::array({"string", "number", "boolean"})}}},
+                                {"description",
+                                 "Backend-specific key/value options, for example "
+                                 "{\"guest_os\":\"windows11-64\",\"vhv\":true} for VMware, "
+                                 "{\"ostype\":\"Ubuntu_64\"} for VirtualBox, "
+                                 "{\"gen2\":true,\"switch\":\"Default Switch\"} for Hyper-V, "
+                                 "or {\"node\":\"pve1\",\"storage\":\"local-lvm\"} for PVE."}}},
                  {"purpose", purpose_property()}},
             Json::array({"name", "disposition", "purpose"})),
         {"vm", "create"}));

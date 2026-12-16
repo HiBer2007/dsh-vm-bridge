@@ -168,8 +168,14 @@ ProcessResult run_process(const std::string& command_line, const std::string& ut
   const UniqueHandle process_handle(process.hProcess);
   const UniqueHandle thread_handle(process.hThread);
 
-  // Drain the pipes on the calling thread after the child exits to avoid a
-  // deadlock on filled pipe buffers: wait first with a bounded timeout.
+  // Drain both pipes while the child runs. Reading only after exit deadlocks
+  // tools that print more than a pipe buffer (for example VBoxManage
+  // showvminfo --machinereadable).
+  std::string stdout_text;
+  std::string stderr_text;
+  std::thread stdout_reader([&] { stdout_text = read_pipe(stdout_read); });
+  std::thread stderr_reader([&] { stderr_text = read_pipe(stderr_read); });
+
   const DWORD waited = ::WaitForSingleObject(process.hProcess, static_cast<DWORD>(timeout_ms));
   if (waited == WAIT_TIMEOUT) {
     result.timed_out = true;
@@ -177,8 +183,10 @@ ProcessResult run_process(const std::string& command_line, const std::string& ut
     ::WaitForSingleObject(process.hProcess, 5000);
   }
 
-  result.stdout_text = read_pipe(stdout_read);
-  result.stderr_text = read_pipe(stderr_read);
+  stdout_reader.join();
+  stderr_reader.join();
+  result.stdout_text = std::move(stdout_text);
+  result.stderr_text = std::move(stderr_text);
   ::CloseHandle(stdout_read);
   ::CloseHandle(stderr_read);
 

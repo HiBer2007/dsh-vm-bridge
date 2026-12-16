@@ -11,6 +11,8 @@
 
 namespace vmb::rfb {
 
+class Transport;
+
 // Minimal RFB 3.8 client: enough to capture frames, stream updates and inject
 // pointer/keyboard input. Encodings are limited to Raw on purpose — it is the
 // one encoding every VNC server implements, and decoding correctness matters
@@ -27,6 +29,8 @@ class Client {
   Client& operator=(const Client&) = delete;
 
   void connect(const std::string& host, int port, int timeout_ms = 5000);
+  // Uses an already-connected transport (for example WebSocket over HTTPS).
+  void attach(std::unique_ptr<Transport> transport);
   bool connected() const;
 
   // Performs the protocol handshake and asks for a 32-bit true-colour format.

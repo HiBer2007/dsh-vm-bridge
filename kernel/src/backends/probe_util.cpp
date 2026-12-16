@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "backends/common.hpp"
 #include "util/error.hpp"
@@ -66,6 +67,24 @@ bool program_files_candidate(const wchar_t* relative, std::wstring* found_path) 
     }
   }
   return false;
+}
+
+std::string file_version_utf8(const std::wstring& path) {
+  DWORD ignored = 0;
+  const DWORD size = ::GetFileVersionInfoSizeW(path.c_str(), &ignored);
+  if (size == 0) return {};
+  std::vector<unsigned char> data(size);
+  if (::GetFileVersionInfoW(path.c_str(), 0, size, data.data()) == 0) return {};
+  VS_FIXEDFILEINFO* info = nullptr;
+  UINT length = 0;
+  if (::VerQueryValueW(data.data(), L"\\", reinterpret_cast<LPVOID*>(&info), &length) == 0 ||
+      info == nullptr) {
+    return {};
+  }
+  return std::to_string(HIWORD(info->dwFileVersionMS)) + "." +
+         std::to_string(LOWORD(info->dwFileVersionMS)) + "." +
+         std::to_string(HIWORD(info->dwFileVersionLS)) + "." +
+         std::to_string(LOWORD(info->dwFileVersionLS));
 }
 
 }  // namespace vmb::probe

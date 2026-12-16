@@ -56,7 +56,7 @@ void put_u32(std::vector<unsigned char>& out, std::uint32_t value) {
 }
 
 const unsigned char kPixelFormat[16] = {
-    32, 24, 0, 1, 255, 0, 255, 0, 255, 0, 16, 8, 0, 0, 0, 0,
+    32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
 };
 
 }  // namespace

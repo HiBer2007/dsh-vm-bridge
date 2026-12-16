@@ -13,4 +13,8 @@ namespace vmb::png {
 // Returns the number of bytes written.
 std::size_t write_png(const std::filesystem::path& path, const rfb::ScreenFrame& frame);
 
+// Decodes a PNG file into a 32bpp BGRA frame through WIC (used by backends
+// whose native screenshot command writes a PNG file, such as VirtualBox).
+rfb::ScreenFrame read_png(const std::filesystem::path& path);
+
 }  // namespace vmb::png

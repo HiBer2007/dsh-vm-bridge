@@ -232,11 +232,11 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 
 | 后端 | 模式 | 所需权限 | 截图 | 键鼠 | 远程连接 | 预设盘 |
 |---|---|---|---|---|---|---|
-| Hyper-V | 本地+远程 | admin（WMI/差分盘） | WMI 缩略图(低清)→RDP/guest-agent 增强 | 原生无 → guest-agent / RDP | RDP | VHDX 差分盘 |
-| VMware Workstation | 本地 | none | vmrun captureScreen | 开启 VM 内嵌 VNC 后走 VNC | VNC | linked clone |
-| VirtualBox | 本地 | none | screenshotpng | keyboardputscancode / 内置 VNC | VNC | 差异介质 |
+| Hyper-V | 本地+远程（远端未实测） | admin（本地） | 未实现（`none`） | 未实现（`none`） | vmconnect | VHDX 差分盘 |
+| VMware Workstation | 本地 | none | 内嵌 VNC → RFB ✓ | 内嵌 VNC → RFB ✓ | VNC（回环） | 独立 VMDK 拷贝（copied-disk） |
+| VirtualBox | 本地 | none | controlvm screenshotpng ✓ | 仅键盘（keyboardputstring/scancode） | 无（`remote_connect:false`） | VDI 差异介质 ✓ |
 | QEMU+VNC | 本地+远程 | none | RFB ✓ | RFB ✓ | VNC | qcow2 backing |
-| PVE | 远程 | none（远程 API+票据） | noVNC websocket ✓ | noVNC websocket ✓ | noVNC URL(票据) | linked clone |
+| PVE | 远程 | none（API Token） | VNC WebSocket → RFB ✓ | VNC WebSocket → RFB ✓ | noVNC URL（PVE 网页登录） | 本地镜像预设不支持；`--extra template=<vmid>` linked clone |
 | Windows Sandbox | 本地 | admin（M7 实测标注） | ✗ | ✗ | ✗ | 只读映射目录+启动脚本（模拟） |
 | mock | 本地(开发) | none | 测试 RFB 源 ✓ | ✓ | — | 假盘 |
 
@@ -457,7 +457,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | M4 | ✅ 2026-12-14 | 83 项 doctest 全绿 + 70 项 CLI 契约检查 + 26 项 MCP 客户端检查全绿（ctest 3/3）；`vmbridge mcp` 在 Kernel 内实现（stdio JSON-RPC 2.0，协议版本 2025-06-18/2025-03-26/2024-11-05 协商），20 个 `vm_*` 工具与 CLI 同构（参数→argv 复用同一 dispatch），`purpose` schema 必填 + 服务端二次校验，工具失败以 `isError` 结果返回（携带 `error.code`/`op_ref`），未知工具/方法为 JSON-RPC 协议错误；Node 客户端实测：初始化/列工具/增删启停/截图/输入/审计/预设/权限/错误路径/**双会话隔离** |
 | M5 | ✅ 2026-12-14 | 7 项 Node 测试全绿（含**与内核 MCP 目录的漂移比对**、真实工具调用打到 mock、投影折叠、参数翻译、命令/路由注册）；`install_bundle` → `application: applied`，`include:vm-bridge` 行 `fiberPhase: active`；宿主工具目录实测出现全部 **20 个 `vm_*` 工具**；`/vm-bridge/state` 与 `/vm-bridge/screenshot` 已挂载并对无 Cookie 请求返回 401（浏览器鉴权由 `connection.requestRejection` 把关）；沙箱 janitor 定时器与 `/vm`、`/vm-backend`、`/vm-grant` 命令已注册 |
 | M6 | ✅ 2026-12-14 | 12 项渲染测试全绿（react-dom/server：标记、沙箱倒计时定宽槽位与 `---` 占位、无画面后端的降级文案、常规机不显示弃用、6 个页签各自的行/空态、后端能力矩阵、授权与审计、格式化器边界）；**实机座位验证**：`cordis_inspect_query`(client `VmBridge`) 返回 `main` 槽含 `key: "vm-bridge"`、`sidebar.panellist` 含 `id: "vm-bridge"`（order 15，位于 schedules 与 docwrite 之间），6 页签与三条路由在册；`npm install` 后 `install_bundle` → `application: applied` 无告警 |
-| M7 | 进行中（2026-12-15 续作） | **Windows Sandbox + QEMU 已落地**：`ctest` 4/4 通过（101 项 doctest + CLI 契约 + QEMU fake 全链路 13 项 + MCP 客户端）；Windows Sandbox 后端覆盖 `.wsb` 生成/只读映射/预设描述/永久机拒绝/销毁，QEMU 后端覆盖 qcow2 与 backing、逐 VM 进程、VNC 截图/键鼠、QMP 暂停/恢复/关机、预设封盘与删除清理；`setup --backend windows-sandbox` 自动进入仅沙箱模式。剩余：VirtualBox、VMware、PVE、Hyper-V 后端仍为探测桩，待实现与真机验证 |
+| M7 | ✅ 2026-12-16（后端全部落地；Hyper-V 待在可用主机补实测） | 7 个后端全部为真实实现、无探测桩；VMware 17.6.4、VirtualBox 7.2.24、QEMU 11.1.4 真机 smoke 全通过；PVE 用 fake HTTPS API + VNC WebSocket 服务完成全链路测试；Windows Sandbox 仍只有替身覆盖（本机家庭版无功能）；Hyper-V 只有实现与不可用诊断路径（本机无 `vmms`/模块）。详见下方 M7 收尾记录 |
 | M8 | 未开始 | — |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
@@ -475,4 +475,33 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 4. **M6 的工具卡片未做自定义渲染**：需求 8「purpose 显示于工具调用」已由默认工具卡片满足——`purpose` 是每个工具的必填参数，卡片会列出全部参数。`tool.call.toolview` 是 `shadows-shipped-ui` 的键控槽且其 props 契约未公开，贸然替换有把内置卡片渲染弄坏的风险；等有明确需求再按官方约定复刻。
 5. **M6 的实时画面用轮询而非 WebSocket**：监视页每 5 秒拉 `/vm-bridge/state` 并刷新 `/vm-bridge/screenshot`（`?t=` 去缓存），已满足「监视页能看画面」；WebSocket 帧流留待真正需要更高帧率时再引入，避免先造一个没有消费者的升级握手。
 6. **M7 的 Windows Sandbox 未在真机启动**：本机为 Windows 11 家庭版，没有 Windows Sandbox 可选功能；后端按文档实现 `.wsb`/映射/启动/跟踪/销毁并用测试替身覆盖，启动成功路径与真实桌面交互需在 Pro/Enterprise/Education 宿主机补验。
-7. **M7 的 QEMU 未用真实二进制验收**：下载受阻，集成测试使用 fake qemu-img/qemu-system 验证进程、RFB、QMP、封盘与清理链路；真实 `qemu-system-x86_64` 的命令行兼容性（尤其 `-display none` 与 `-vnc` 组合、QMP 语法）需在装有 QEMU 的宿主机补一次 smoke。
+7. **M7 的 QEMU 未用真实二进制验收**（已解决）：后续经清华 TUNA 镜像安装 MSYS2 QEMU 11.1.4 并真机实测；见下方 M7 收尾记录。真实测试发现并修复了 `-display none` 与 `-vnc` 组合以及 RFB pixel-format 字节序问题。
+
+### M7 收尾记录（2026-12-16，工作区 `C:\Users\bob_2\Desktop\dsh-vm`）
+
+**环境**：本机 Windows 11 家庭版 10.0.26200；没有 `vmms`、Hyper-V PowerShell 模块或 Windows Sandbox 可选功能。本轮通过清华 TUNA：
+
+* MSYS2 已安装于 `C:\msys64`，`C:\msys64\ucrt64\bin` 提供 QEMU **11.1.4**（`qemu-system-x86_64.exe`、`qemu-img.exe`）；TUNA 配置写入 pacman 镜像。
+* VirtualBox **7.2.24r175303** 从 TUNA 下载（Oracle 签名校验通过）并以 `--silent --ignore-reboot` 安装；`VBoxManage.exe` 位于 `C:\Program Files\Oracle\VirtualBox`。其 7.2.24 安装不含 VRDE VNC 扩展包，因此实现改用 `controlvm screenshotpng` + WIC 解码截图、`keyboardputstring`/`keyboardputscancode` 键盘注入，并诚实声明 `input: keyboard`、`remote_connect: false`；鼠标/远程连接返回 `BACKEND_UNSUPPORTED`。
+* VMware Workstation **17.6.4** 原本已安装，真机验证通过。
+
+**后端实现与验证**：
+
+| 后端 | 实现要点 | 本轮验证 |
+|---|---|---|
+| VMware | VMX 生成、vmrun 电源、内嵌 loopback VNC、vdisk 磁盘、独立 VMDK 预设拷贝 | 真机 `vmware_smoke.ps1` 全部通过（含 `--extra guest_os=windows11-64`、截图 720×400 PNG、输入、暂停/恢复/停止、预设封盘/子盘启动/删除） |
+| VirtualBox | VBoxManage 生命周期、VDI 差分介质、screenshotpng + WIC 解码、键盘 scancode、预设 VDI 重新分配 UUID | 真机 `virtualbox_smoke.ps1` 全部通过（含 `--extra ostype=Windows11_64`、截图、键盘文本/按键/组合键、鼠标与远程拒绝、暂停/停止、预设封盘/差分盘启动/删除） |
+| QEMU | qcow2/backing、VNC/RFB、QMP、预设封盘；修复 RFB pixel-format max 字段为网络字节序；移除与 `-vnc` 冲突的 `-display none`；QMP 跨包缓冲并跳过事件 | 真机 `qemu_real_smoke.ps1` 全部通过（QEMU 11.1.4，截图 720×400 PNG、输入、QMP 暂停/恢复、停止/删除、qcow2 封盘 + backing 子盘启动/截图/删除）；fake-QEMU 测试继续通过 |
+| PVE | WinHTTP REST（API Token）、DPAPI `credentials.dat`、任务轮询、状态映射、`--extra template`；WinHTTP WebSocket 作为新的 `rfb::Transport` 承载 VNC | `pve_fake_smoke.ps1` 全部通过：setup/Token 不落明文、backend test、创建、配置/扩容、启动、noVNC URL、WebSocket RFB 截图、输入、暂停/恢复、关机、删除、本地镜像预设拒绝。**没有真实 PVE 集群可用于测试** |
+| Hyper-V | PowerShell 5.1 脚本 + `Invoke-Command` 远程包装；生命周期/配置/VHDX 差分/预设导出；能力 `screenshot:none`、`input:none`、`connect_info=vmconnect` | 本机无 `vmms`/模块，仅验证 `backend list/test` 报告不可用及诊断原因；**未在 Hyper-V 主机真机验证**，远程模式亦未验证 |
+| Windows Sandbox | 上一轮实现保持不变 | 仍仅替身/单测覆盖；家庭版无该可选功能 |
+
+**横切修复**：
+
+* RFB `kPixelFormat` 的 red/green/blue max 字段改为网络字节序（`0x00FF` 而非 `0xFF00`）；真实 QEMU 只有在修正后才能返回 framebuffer update。
+* `run_process` 改为并发线程读取 stdout/stderr（`std::thread`）后再等待进程；修复 `VBoxManage showvminfo --machinereadable` 输出超过 4096 字节管道缓冲区导致的死锁。
+* `--extra` 支持 `key=value`（布尔值转 JSON bool）；插件 `vm_create` 增加 `extra` 对象并展平为重复 `--extra key=value` 参数。
+* 新增 `util/credentials`（DPAPI + `credentials.dat`）、`util/png::read_png`（WIC）、`rfb::Transport` 抽象与 `rfb::Client::attach`。
+* CTest 新增 `pve_fake_smoke`、`vmware_smoke`、`qemu_real_smoke`、`virtualbox_smoke`；每个真机 smoke 在对应软件缺失时以 SKIP 退出 0。
+
+**仍未完成/边界**：Hyper-V 真机与远程验证；真实 PVE 集群验证；Windows Sandbox 真机启动；VirtualBox 鼠标注入/远程控制台（需 VNC 扩展包或 Guest Additions）；QEMU 远程 SSH 隧道；M8 guest-agent 增强。

@@ -206,6 +206,17 @@ function paramsToArgv(params) {
       }
       continue
     }
+    if (flag === '--extra' && isRecord(value)) {
+      for (const [extraKey, extraValue] of Object.entries(value)) {
+        if (extraValue === null || extraValue === undefined) continue
+        if (typeof extraValue === 'boolean') {
+          tokens.push(flag, extraValue ? extraKey : `${extraKey}=false`)
+        } else {
+          tokens.push(flag, `${extraKey}=${extraValue}`)
+        }
+      }
+      continue
+    }
     tokens.push(flag, typeof value === 'string' ? value : JSON.stringify(value))
   }
   return tokens
@@ -310,6 +321,14 @@ const TOOLS = [
       tags: { type: 'array', items: { type: 'string' } },
       backend: { type: 'string', description: 'Override the active backend for this VM.' },
       start: { type: 'boolean', description: 'Start the VM right after creating it.' },
+      extra: {
+        type: 'object',
+        additionalProperties: { type: ['string', 'number', 'boolean'] },
+        description: 'Backend-specific key/value options, for example '
+          + '{"guest_os":"windows11-64","vhv":true} for VMware, '
+          + '{"ostype":"Ubuntu_64"} for VirtualBox, {"gen2":true,"switch":"Default Switch"} '
+          + 'for Hyper-V, or {"node":"pve1","storage":"local-lvm","ostype":"win11"} for PVE.',
+      },
     },
     ['name', 'disposition'],
   ),

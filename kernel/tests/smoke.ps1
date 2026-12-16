@@ -53,7 +53,7 @@ try {
     $mock = $r.json.data.backends | Where-Object { $_.id -eq 'mock' }
     $hyperv = $r.json.data.backends | Where-Object { $_.id -eq 'hyperv' }
     $r.exit -eq 0 -and ($ids -contains 'mock') -and ($ids -contains 'hyperv') -and
-      $mock.implemented -eq $true -and $hyperv.implemented -eq $false -and
+      $mock.implemented -eq $true -and $hyperv.implemented -eq $true -and
       $r.json.data.default -eq 'hyperv'
   }
 

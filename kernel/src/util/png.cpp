@@ -134,4 +134,45 @@ std::size_t write_png(const std::filesystem::path& path, const rfb::ScreenFrame&
   return static_cast<std::size_t>(size);
 }
 
+rfb::ScreenFrame read_png(const std::filesystem::path& path) {
+  const ComScope com;
+  ComPtr<IWICImagingFactory> factory;
+  check(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                           IID_IWICImagingFactory,
+                           reinterpret_cast<void**>(factory.put())),
+        "CoCreateInstance(IWICImagingFactory)");
+
+  ComPtr<IWICBitmapDecoder> decoder;
+  check(factory->CreateDecoderFromFilename(path.wstring().c_str(), nullptr, GENERIC_READ,
+                                           WICDecodeMetadataCacheOnLoad, decoder.put()),
+        "CreateDecoderFromFilename");
+  ComPtr<IWICBitmapFrameDecode> source;
+  check(decoder->GetFrame(0, source.put()), "GetFrame");
+
+  UINT width = 0;
+  UINT height = 0;
+  check(source->GetSize(&width, &height), "GetSize");
+  if (width == 0 || height == 0 || width > 16384 || height > 16384) {
+    fail(ErrorCode::BackendError, "Decoded PNG has an unsupported size",
+         {{"width", width}, {"height", height}});
+  }
+
+  ComPtr<IWICFormatConverter> converter;
+  check(factory->CreateFormatConverter(converter.put()), "CreateFormatConverter");
+  check(converter->Initialize(source.get(), GUID_WICPixelFormat32bppBGRA,
+                              WICBitmapDitherTypeNone, nullptr, 0.0,
+                              WICBitmapPaletteTypeCustom),
+        "FormatConverter Initialize");
+
+  rfb::ScreenFrame frame;
+  frame.width = static_cast<int>(width);
+  frame.height = static_cast<int>(height);
+  const UINT stride = width * 4;
+  frame.pixels.resize(static_cast<std::size_t>(stride) * height);
+  check(converter->CopyPixels(nullptr, stride, static_cast<UINT>(frame.pixels.size()),
+                              frame.pixels.data()),
+        "CopyPixels");
+  return frame;
+}
+
 }  // namespace vmb::png

@@ -17,7 +17,7 @@ struct Paths;
 class Store;
 
 enum class ScreenshotLevel { None = 0, Low = 1, Full = 2 };
-enum class InputLevel { None = 0, Full = 1 };
+enum class InputLevel { None = 0, Keyboard = 1, Full = 2 };
 
 const char* screenshot_level_name(ScreenshotLevel level) noexcept;
 const char* input_level_name(InputLevel level) noexcept;

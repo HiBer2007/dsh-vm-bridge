@@ -5,11 +5,6 @@
 // qemu-system-x86_64 process per VM, RFB for screen capture/input and QMP for
 // pause/resume/powerdown. Screen and input reuse the kernel's own RFB client.
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -21,12 +16,12 @@
 
 #include "backends/common.hpp"
 #include "backends/qemu.hpp"
+#include "backends/vnc.hpp"
 #include "core/paths.hpp"
 #include "core/store.hpp"
-#include "rfb/client.hpp"
-#include "rfb/keysym.hpp"
 #include "rfb/socket.hpp"
 #include "util/error.hpp"
+#include "util/net.hpp"
 #include "util/process.hpp"
 #include "util/text.hpp"
 
@@ -75,9 +70,8 @@ std::vector<std::string> build_arguments(const LaunchSpec& spec) {
     args.push_back("tcp:127.0.0.1:" + std::to_string(spec.qmp_port) +
                    ",server=on,wait=off");
   }
-  // -vnc is the display backend; none keeps a desktop window from opening.
-  args.push_back("-display");
-  args.push_back("none");
+  // -vnc IS the display backend: it opens no local window, while a separate
+  // `-display none` would leave the VNC server without a console to export.
   args.push_back("-monitor");
   args.push_back("none");
   args.push_back("-serial");
@@ -118,6 +112,16 @@ bool find_tools(Tools* tools, std::string* reason) {
     if (reason != nullptr) reason->clear();
     return true;
   }
+  // MSYS2 installs QEMU under its environment prefix; the UCRT64 repository is
+  // where the current package lives. Both binaries sit next to their DLLs, so
+  // the standard loader search finds the dependencies without a PATH change.
+  for (const char* fixed : {"C:\\msys64\\ucrt64\\bin", "C:\\msys64\\clang64\\bin",
+                            "C:\\msys64\\mingw64\\bin"}) {
+    if (try_dir(fixed)) {
+      if (reason != nullptr) reason->clear();
+      return true;
+    }
+  }
 
   std::wstring system;
   if (probe::find_executable(L"qemu-system-x86_64", &system)) {
@@ -137,7 +141,7 @@ bool find_tools(Tools* tools, std::string* reason) {
   if (reason != nullptr) {
     *reason =
         "qemu-system-x86_64.exe and qemu-img.exe were not found together on PATH, "
-        "in Program Files\\qemu, or in VMBRIDGE_QEMU_DIR";
+        "in Program Files\\qemu, under C:\\msys64, or in VMBRIDGE_QEMU_DIR";
   }
   return false;
 }
@@ -224,25 +228,6 @@ std::string run_tool(const std::wstring& executable, const std::vector<std::stri
           {"stderr", text::from_ansi(result.stderr_text)}});
   }
   return text::from_ansi(result.stdout_text);
-}
-
-int pick_free_port(int first, int last) {
-  rfb::ensure_winsock();
-  for (int port = first; port <= last; ++port) {
-    const SOCKET socket_handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket_handle == INVALID_SOCKET) continue;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(static_cast<u_short>(port));
-    const int bound = ::bind(socket_handle, reinterpret_cast<sockaddr*>(&address),
-                             sizeof(address));
-    ::closesocket(socket_handle);
-    if (bound == 0) return port;
-  }
-  fail(ErrorCode::BackendError,
-       "No free local TCP port in " + std::to_string(first) + ".." + std::to_string(last),
-       {{"range", std::to_string(first) + "-" + std::to_string(last)}});
 }
 
 int vnc_port(const Json& record) { return record.value("vnc_port", 5900); }
@@ -448,9 +433,9 @@ class QemuBackend final : public Backend {
                  {"create", "-f", "qcow2", disk_path, std::to_string(spec.disk_gb) + "G"});
       }
 
-      const int vnc = pick_free_port(5900, 5999);
-      int qmp = pick_free_port(45000, 45999);
-      if (qmp == vnc) qmp = pick_free_port(46000, 46999);
+      const int vnc = net::pick_free_loopback_port(5900, 5999);
+      int qmp = net::pick_free_loopback_port(45000, 45999);
+      if (qmp == vnc) qmp = net::pick_free_loopback_port(46000, 46999);
 
       Json record = Json::object();
       record["ref"] = ref;
@@ -731,17 +716,7 @@ class QemuBackend final : public Backend {
     if (pid == 0 || !process_alive(pid)) {
       fail(ErrorCode::Conflict, "The QEMU VM is not running", {{"ref", ref}});
     }
-    rfb::Client client;
-    try {
-      client.connect("127.0.0.1", vnc_port(record), 5000);
-      client.handshake();
-      rfb::ScreenFrame frame = client.capture();
-      client.close();
-      return frame;
-    } catch (...) {
-      client.close();
-      throw;
-    }
+    return vnc::capture(vnc_port(record), 8, 5000);
   }
 
   void send_input(const BackendEnv& env, const std::string& ref,
@@ -751,57 +726,15 @@ class QemuBackend final : public Backend {
     if (pid == 0 || !process_alive(pid)) {
       fail(ErrorCode::Conflict, "The QEMU VM is not running", {{"ref", ref}});
     }
-    rfb::Client client;
-    try {
-      client.connect("127.0.0.1", vnc_port(record), 5000);
-      client.handshake();
-      switch (event.kind) {
-        case InputEvent::Kind::Move:
-          client.pointer(event.x, event.y, 0);
-          break;
-        case InputEvent::Kind::Click:
-          client.click(event.x, event.y, event.button, event.double_click);
-          break;
-        case InputEvent::Kind::Wheel:
-          client.wheel(event.x, event.y, event.dy != 0 ? event.dy : event.dx);
-          break;
-        case InputEvent::Kind::Text:
-          client.type_text(event.text);
-          break;
-        case InputEvent::Kind::Key: {
-          const auto keysym = rfb::keysym_for_name(event.key);
-          if (!keysym.has_value()) {
-            fail(ErrorCode::InvalidArgument, "Unknown key name: " + event.key,
-                 {{"key", event.key}});
-          }
-          client.key(*keysym, true);
-          client.key(*keysym, false);
-          break;
-        }
-        case InputEvent::Kind::Combo:
-          client.send_combo(event.combo);
-          break;
-      }
-      client.close();
-    } catch (...) {
-      client.close();
-      throw;
-    }
+    vnc::send_input(vnc_port(record), event, 4, 5000);
   }
 
   Json connect_info(const BackendEnv& env, const std::string& ref) override {
     const Json record = load_record(env, ref);
     const int port = vnc_port(record);
     const auto pid = record.value("pid", 0u);
-    Json out = Json::object();
-    out["kind"] = "vnc";
-    out["address"] = "127.0.0.1:" + std::to_string(port);
-    out["url"] = "vnc://127.0.0.1:" + std::to_string(port);
-    out["one_time_credential"] = Json(nullptr);
-    out["expires_at"] = Json(nullptr);
-    out["running"] = pid != 0 && process_alive(pid);
-    out["note"] = "VNC is bound to loopback with no password; use a local VNC viewer.";
-    return out;
+    return vnc::connect_info(port, pid != 0 && process_alive(pid),
+                             "VNC is bound to loopback with no password; use a local VNC viewer.");
   }
 };
 

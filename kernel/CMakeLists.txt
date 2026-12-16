@@ -45,7 +45,9 @@ set(VMB_SOURCES
   src/util/args.cpp
   src/util/sqlite.cpp
   src/util/process.cpp
+  src/util/net.cpp
   src/util/hash.cpp
+  src/util/credentials.cpp
   src/util/png.cpp
   src/rfb/frame.cpp
   src/rfb/socket.cpp
@@ -65,6 +67,11 @@ set(VMB_SOURCES
   src/backends/mock.cpp
   src/backends/windows_sandbox.cpp
   src/backends/qemu.cpp
+  src/backends/vmware.cpp
+  src/backends/virtualbox.cpp
+  src/backends/hyperv.cpp
+  src/backends/pve.cpp
+  src/backends/vnc.cpp
   src/backends/probes.cpp
   src/mcp/tools.cpp
   src/mcp/server.cpp
@@ -80,7 +87,7 @@ target_link_libraries(vmb_core PUBLIC vmb_sqlite)
 if(WIN32)
   target_link_libraries(vmb_core PUBLIC
     advapi32 ole32 oleaut32 uuid winhttp windowscodecs shell32 user32 shlwapi bcrypt
-    ws2_32)
+    ws2_32 version crypt32)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -114,6 +121,7 @@ add_executable(vmbridge_tests
   tests/test_mock_backend.cpp
   tests/test_windows_sandbox.cpp
   tests/test_qemu.cpp
+  tests/test_vmware.cpp
   tests/test_process.cpp)
 target_link_libraries(vmbridge_tests PRIVATE vmb_core)
 add_test(NAME unit COMMAND vmbridge_tests)
@@ -143,6 +151,21 @@ if(WIN32)
             -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu_fake_smoke.ps1
             -Exe $<TARGET_FILE:vmbridge>
             -FakeDir $<TARGET_FILE_DIR:fake_qemu_system>)
+
+  add_test(NAME vmware_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmware_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>)
+
+  add_test(NAME qemu_real_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu_real_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>)
+
+  add_test(NAME virtualbox_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/virtualbox_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>)
 endif()
 
 # The MCP server is exercised by a real stdio client (Node is present wherever the
@@ -152,4 +175,12 @@ if(NODE_EXECUTABLE)
   add_test(NAME mcp_client
     COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp-client.mjs
             $<TARGET_FILE:vmbridge>)
+
+  if(WIN32)
+    add_test(NAME pve_fake_smoke
+      COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+              -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/pve_fake_smoke.ps1
+              -Exe $<TARGET_FILE:vmbridge>
+              -ServerScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/pve_fake_server.mjs)
+  endif()
 endif()

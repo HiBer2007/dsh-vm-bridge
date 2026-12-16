@@ -2,6 +2,7 @@
 // Copyright (C) 2026 HiBer2007
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <vector>
@@ -93,6 +94,18 @@ TEST_CASE("mcp: aliases map onto the CLI vocabulary") {
   const Args args = Args::parse(tokens, 0, common_switch_names());
   CHECK(args.get("vm") == "abc");
   CHECK(args.flag("yes"));
+}
+
+TEST_CASE("mcp: backend extra options flatten into repeated --extra flags") {
+  const Json params = Json{
+      {"purpose", "create with backend options"},
+      {"extra", Json{{"guest_os", "windows11-64"}, {"vhv", true}, {"legacy", false}}}};
+  const auto tokens = mcp::argv_from_params(params, {"vm", "create"});
+  const Args args = Args::parse(tokens, 0, common_switch_names());
+  const auto extra = args.all("extra");
+  CHECK(std::find(extra.begin(), extra.end(), "guest_os=windows11-64") != extra.end());
+  CHECK(std::find(extra.begin(), extra.end(), "vhv") != extra.end());
+  CHECK(std::find(extra.begin(), extra.end(), "legacy=false") != extra.end());
 }
 
 TEST_CASE("mcp: false booleans and nulls are omitted") {

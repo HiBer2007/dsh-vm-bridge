@@ -205,6 +205,15 @@ test('parameters translate to CLI flags', () => {
 
   const tokens = __internals.paramsToArgv({ name: 'x', tags: ['a', 'b'], start: true, force: false })
   assert.deepEqual(tokens.sort(), ['--name', '--start', '--tag', '--tag', 'x', 'a', 'b'].sort())
+
+  const extra = __internals.paramsToArgv({
+    extra: { guest_os: 'windows11-64', vhv: true, legacy: false },
+  })
+  assert.deepEqual(extra, [
+    '--extra', 'guest_os=windows11-64',
+    '--extra', 'vhv',
+    '--extra', 'legacy=false',
+  ])
 })
 
 test('a tool call reaches the mock backend and is audited', async () => {

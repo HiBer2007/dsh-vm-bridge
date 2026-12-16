@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: LicenseRef-OIHS-1.1
+// Copyright (C) 2026 HiBer2007
+//
+// Minimal Proxmox VE API + VNC-over-WebSocket test double. It is intentionally
+// dependency-free: the RFB server, WebSocket framing and form parsing are all
+// implemented here so the PVE backend can be exercised without a cluster.
+
+import http from 'node:http'
+import crypto from 'node:crypto'
+
+const port = Number(process.argv[2] ?? 18006)
+const expectedToken = 'PVEAPIToken=root@pam!test=secret'
+const state = {
+  nextid: 100,
+  vms: new Map(),
+  deleted: [],
+  requests: [],
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(body),
+  })
+  res.end(body)
+}
+
+function readBody(req) {
+  return new Promise(resolve => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+  })
+}
+
+function upid(node, vmid, op) {
+  return `UPID:${node}:00000001:00000001:00000001:${op}:${vmid}:root@pam:`
+}
+
+function current(vm) {
+  return {
+    status: vm.status,
+    qmpstatus: vm.qmpstatus,
+    vmid: Number(vm.vmid),
+    name: vm.name,
+    memory: Number(vm.memory ?? 0),
+    cores: Number(vm.cores ?? 0),
+    scsi0: vm.scsi0 ?? '',
+    net0: vm.net0 ?? '',
+    ide2: vm.ide2 ?? '',
+  }
+}
+
+function handleApi(req, res, url, body) {
+  if (url.pathname === '/__state') {
+    sendJson(res, 200, {
+      nextid: state.nextid,
+      vms: [...state.vms.values()],
+      deleted: state.deleted,
+      requests: state.requests,
+    })
+    return
+  }
+  if (req.headers.authorization !== expectedToken) {
+    sendJson(res, 401, { data: null, errors: { auth: 'bad token' } })
+    return
+  }
+  const path = url.pathname.replace(/^\/api2\/json/, '')
+  const form = new URLSearchParams(body)
+  state.requests.push({ method: req.method, path, body })
+
+  let match
+  if (req.method === 'GET' && path === '/nodes') {
+    sendJson(res, 200, { data: [{ node: 'pve1', status: 'online' }] })
+    return
+  }
+  if (req.method === 'GET' && path === '/cluster/nextid') {
+    sendJson(res, 200, { data: String(state.nextid) })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/tasks\/(.+)\/status$/))) {
+    sendJson(res, 200, {
+      data: { status: 'stopped', exitstatus: 'OK', upid: decodeURIComponent(match[2]) },
+    })
+    return
+  }
+  if (req.method === 'POST' && /^\/nodes\/[^/]+\/qemu$/.test(path)) {
+    const vmid = String(form.get('vmid') ?? '')
+    if (!vmid) {
+      sendJson(res, 400, { data: null, errors: { vmid: 'missing' } })
+      return
+    }
+    state.nextid = Math.max(state.nextid, Number(vmid) + 1)
+    state.vms.set(vmid, {
+      vmid,
+      name: form.get('name') ?? `vm-${vmid}`,
+      memory: Number(form.get('memory') ?? 512),
+      cores: Number(form.get('cores') ?? 1),
+      status: 'stopped',
+      qmpstatus: 'stopped',
+      scsi0: form.get('scsi0') ?? '',
+      net0: form.get('net0') ?? '',
+      ide2: form.get('ide2') ?? '',
+      ostype: form.get('ostype') ?? '',
+    })
+    sendJson(res, 200, { data: upid('pve1', vmid, 'qmcreate') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/clone$/)) && req.method === 'POST') {
+    const vmid = String(form.get('newid') ?? state.nextid)
+    const source = state.vms.get(match[2])
+    state.nextid = Math.max(state.nextid, Number(vmid) + 1)
+    state.vms.set(vmid, {
+      ...(source ?? {
+        memory: 512,
+        cores: 1,
+        scsi0: 'local-lvm:1',
+        net0: '',
+        ide2: '',
+      }),
+      vmid,
+      name: form.get('name') ?? `clone-${vmid}`,
+      status: 'stopped',
+      qmpstatus: 'stopped',
+    })
+    sendJson(res, 200, { data: upid(match[1], vmid, 'qmclone') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)$/)) && req.method === 'DELETE') {
+    const vmid = match[2]
+    state.vms.delete(vmid)
+    state.deleted.push(vmid)
+    sendJson(res, 200, { data: upid(match[1], vmid, 'qmdestroy') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/status\/current$/)) &&
+      req.method === 'GET') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    sendJson(res, 200, { data: current(vm) })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/config$/)) && req.method === 'PUT') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    if (form.has('name')) vm.name = form.get('name')
+    if (form.has('memory')) vm.memory = Number(form.get('memory'))
+    if (form.has('cores')) vm.cores = Number(form.get('cores'))
+    if (form.has('net0')) vm.net0 = form.get('net0')
+    sendJson(res, 200, { data: null })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/resize$/)) && req.method === 'POST') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const size = String(form.get('size') ?? '')
+    const gb = Number(size.replace(/G$/i, ''))
+    if (Number.isFinite(gb)) vm.scsi0 = `local-lvm:${gb}`
+    sendJson(res, 200, { data: upid(match[1], match[2], 'qmresize') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/vncproxy$/)) && req.method === 'POST') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    sendJson(res, 200, { data: { ticket: `ticket-${match[2]}`, port: 5900 } })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/status\/(start|stop|shutdown|suspend|resume)$/)) &&
+      req.method === 'POST') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    if (match[3] === 'start' || match[3] === 'resume') {
+      vm.status = 'running'
+      vm.qmpstatus = 'running'
+    } else if (match[3] === 'suspend') {
+      vm.qmpstatus = 'paused'
+    } else {
+      vm.status = 'stopped'
+      vm.qmpstatus = 'stopped'
+    }
+    sendJson(res, 200, { data: upid(match[1], match[2], `qm${match[3]}`) })
+    return
+  }
+
+  sendJson(res, 404, { data: null, errors: { path: `unknown ${req.method} ${path}` } })
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1')
+  if (url.pathname === '/__state') {
+    sendJson(res, 200, {
+      nextid: state.nextid,
+      vms: [...state.vms.values()],
+      deleted: state.deleted,
+      requests: state.requests,
+    })
+    return
+  }
+  const body = await readBody(req)
+  handleApi(req, res, url, body)
+})
+
+function wsFrame(opcode, payload) {
+  const length = payload.length
+  let header
+  if (length < 126) {
+    header = Buffer.from([0x80 | opcode, length])
+  } else if (length < 65536) {
+    header = Buffer.alloc(4)
+    header[0] = 0x80 | opcode
+    header[1] = 126
+    header.writeUInt16BE(length, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[0] = 0x80 | opcode
+    header[1] = 127
+    header.writeBigUInt64BE(BigInt(length), 2)
+  }
+  return Buffer.concat([header, payload])
+}
+
+function wsSend(socket, opcode, payload) {
+  if (!socket.destroyed) socket.write(wsFrame(opcode, payload))
+}
+
+function startRfb(socket) {
+  const width = 320
+  const height = 240
+  const pixelFormat = Buffer.from([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+  const name = Buffer.from('fake-pve-vnc')
+  const serverInit = Buffer.alloc(4 + 16 + 4 + name.length)
+  serverInit.writeUInt16BE(width, 0)
+  serverInit.writeUInt16BE(height, 2)
+  pixelFormat.copy(serverInit, 4)
+  serverInit.writeUInt32BE(name.length, 20)
+  name.copy(serverInit, 24)
+  let buffer = Buffer.alloc(0)
+  let state = 'version'
+
+  const frame = Buffer.alloc(width * height * 4)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4
+      frame[offset] = Math.floor((x * 255) / width)
+      frame[offset + 1] = Math.floor((y * 255) / height)
+      frame[offset + 2] = 0x40
+      frame[offset + 3] = 0
+    }
+  }
+  function onMessage(text) {
+    buffer = Buffer.concat([buffer, text])
+    for (;;) {
+      if (state === 'version') {
+        if (buffer.length < 12) return
+        buffer = buffer.subarray(12)
+        wsSend(socket, 2, Buffer.from([1, 1]))
+        state = 'security'
+      } else if (state === 'security') {
+        if (buffer.length < 1) return
+        buffer = buffer.subarray(1)
+        wsSend(socket, 2, Buffer.from([0, 0, 0, 0]))
+        state = 'clientinit'
+      } else if (state === 'clientinit') {
+        if (buffer.length < 1) return
+        buffer = buffer.subarray(1)
+        wsSend(socket, 2, serverInit)
+        state = 'messages'
+      } else {
+        if (buffer.length < 1) return
+        const type = buffer[0]
+        if (type === 0) {
+          if (buffer.length < 20) return
+          buffer = buffer.subarray(20)
+        } else if (type === 2) {
+          if (buffer.length < 4) return
+          const count = buffer.readUInt16BE(2)
+          const total = 4 + count * 4
+          if (buffer.length < total) return
+          buffer = buffer.subarray(total)
+        } else if (type === 3) {
+          if (buffer.length < 10) return
+          buffer = buffer.subarray(10)
+          const header = Buffer.alloc(4)
+          header.writeUInt16BE(1, 2)
+          const rect = Buffer.alloc(12)
+          rect.writeUInt16BE(0, 0)
+          rect.writeUInt16BE(0, 2)
+          rect.writeUInt16BE(width, 4)
+          rect.writeUInt16BE(height, 6)
+          rect.writeInt32BE(0, 8)
+          wsSend(socket, 2, Buffer.concat([header, rect, frame]))
+        } else if (type === 4) {
+          if (buffer.length < 8) return
+          buffer = buffer.subarray(8)
+        } else if (type === 5) {
+          if (buffer.length < 6) return
+          buffer = buffer.subarray(6)
+        } else if (type === 6) {
+          if (buffer.length < 8) return
+          const length = buffer.readUInt32BE(4)
+          if (buffer.length < 8 + length) return
+          buffer = buffer.subarray(8 + length)
+        } else {
+          socket.destroy()
+          return
+        }
+      }
+    }
+  }
+  wsSend(socket, 2, Buffer.from('RFB 003.008\n'))
+
+  let wsBuffer = Buffer.alloc(0)
+  let fragments = []
+  socket.on('data', chunk => {
+    wsBuffer = Buffer.concat([wsBuffer, chunk])
+    for (;;) {
+      if (wsBuffer.length < 2) return
+      const first = wsBuffer[0]
+      const second = wsBuffer[1]
+      const fin = (first & 0x80) !== 0
+      const opcode = first & 0x0f
+      const masked = (second & 0x80) !== 0
+      let length = second & 0x7f
+      let offset = 2
+      if (length === 126) {
+        if (wsBuffer.length < 4) return
+        length = wsBuffer.readUInt16BE(2)
+        offset = 4
+      } else if (length === 127) {
+        if (wsBuffer.length < 10) return
+        length = Number(wsBuffer.readBigUInt64BE(2))
+        offset = 10
+      }
+      let mask = null
+      if (masked) {
+        if (wsBuffer.length < offset + 4) return
+        mask = wsBuffer.subarray(offset, offset + 4)
+        offset += 4
+      }
+      if (wsBuffer.length < offset + length) return
+      const payload = Buffer.from(wsBuffer.subarray(offset, offset + length))
+      wsBuffer = wsBuffer.subarray(offset + length)
+      if (masked) {
+        for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
+      }
+      if (opcode === 0x8) {
+        socket.end()
+        return
+      }
+      if (opcode === 0x9) {
+        wsSend(socket, 0xa, payload)
+        continue
+      }
+      if (opcode === 0x2 || opcode === 0x0) {
+        fragments.push(payload)
+        if (fin) {
+          onMessage(Buffer.concat(fragments))
+          fragments = []
+        }
+      }
+    }
+  })
+}
+
+server.on('upgrade', (req, socket) => {
+  // WinHTTP closes the upgraded socket abruptly after each RFB session; keep
+  // the long-lived fake server alive for the next test step.
+  socket.on('error', () => {})
+  const url = new URL(req.url, 'http://127.0.0.1')
+  if (!/^\/api2\/json\/nodes\/[^/]+\/qemu\/[^/]+\/vncwebsocket$/.test(url.pathname)) {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  if (req.headers.authorization !== expectedToken) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  if (url.searchParams.get('vncticket')?.startsWith('ticket-') !== true ||
+      url.searchParams.get('port') !== '5900') {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const key = req.headers['sec-websocket-key']
+  const accept = crypto.createHash('sha1')
+    .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+    .digest('base64')
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n'
+    + 'Upgrade: websocket\r\n'
+    + 'Connection: Upgrade\r\n'
+    + `Sec-WebSocket-Accept: ${accept}\r\n`
+    + 'Sec-WebSocket-Protocol: binary\r\n\r\n',
+  )
+  startRfb(socket)
+})
+
+server.listen(port, '127.0.0.1', () => {
+  process.stdout.write(`PVE_FAKE_LISTENING ${port}\n`)
+})

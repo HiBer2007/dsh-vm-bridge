@@ -22,6 +22,14 @@ All VM logic stays in the kernel. This row only translates tool calls into kerne
 commands, so the CLI, the MCP server and the plugin cannot drift apart — a test
 compares this row's tool table against the kernel's own catalog.
 
+`vm_create` accepts an optional `extra` object of backend-specific key/value
+options (for example `{ "guest_os": "windows11-64", "vhv": true }` for VMware,
+`{ "ostype": "Windows11_64" }` for VirtualBox, `{ "gen2": true }` for Hyper-V, or
+`{ "node": "pve1", "storage": "local-lvm" }` for PVE). The row flattens each entry
+to the kernel's `--extra key=value` / `--extra key` flags. Capability differences
+(for example VirtualBox keyboard-only input or Hyper-V without screen capture)
+are reported by the kernel and shown in the backend page rather than hidden.
+
 ## Configuration
 
 The row accepts (all optional):
@@ -44,7 +52,7 @@ The row accepts (all optional):
 ## Verification
 
 ```
-node --test plugin/test/host.test.mjs
+VMBRIDGE_KERNEL=<path-to-vmbridge.exe> node --test plugin/test/host.test.mjs
 ```
 
 Covers the tool table, the drift check against the kernel's MCP catalog, the

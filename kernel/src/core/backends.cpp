@@ -24,6 +24,7 @@ const char* screenshot_level_name(ScreenshotLevel level) noexcept {
 const char* input_level_name(InputLevel level) noexcept {
   switch (level) {
     case InputLevel::None: return "none";
+    case InputLevel::Keyboard: return "keyboard";
     case InputLevel::Full: return "full";
   }
   return "none";

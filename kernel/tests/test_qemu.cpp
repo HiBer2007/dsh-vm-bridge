@@ -57,7 +57,7 @@ TEST_CASE("qemu: launch arguments cover disk, NIC, VNC and QMP") {
   CHECK(has_pair(args, "-nic", "user,model=e1000"));
   CHECK(has_pair(args, "-vnc", "127.0.0.1:5"));
   CHECK(has_pair(args, "-qmp", "tcp:127.0.0.1:45123,server=on,wait=off"));
-  CHECK(has_pair(args, "-display", "none"));
+  CHECK_FALSE(has_flag(args, "-display"));
   CHECK(has_pair(args, "-monitor", "none"));
   CHECK(has_pair(args, "-serial", "none"));
 }
