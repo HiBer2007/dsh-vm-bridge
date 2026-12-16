@@ -92,6 +92,7 @@ vmbridge version | help | status
 vmbridge setup --backend <id> [--sandbox-only] [--endpoint <url>] [--max-ttl-hours <n>]
                [--token <PVE API token>] [--node <node>] [--storage <storage>]
                [--bridge <bridge>] [--insecure]
+               [--import-storage <PVE storage with Import content>]
                [--guest-agent <url>] [--guest-agent-token <token>]
 vmbridge backend list|status|test [--backend <id>] [--available-only]
 vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group [--dry-run]
@@ -615,18 +616,25 @@ the PVE REST calls used below plus an RFB 3.8 server tunnelled over WebSocket.
   token is not a browser cookie, so the PVE web login is still required for the
   browser console; the ticket/password are returned only by this call and are
   not persisted or audited.
-* **Presets**: local preset image files are not uploaded/imported; capabilities
-  declare `sandbox_disks: false`, `preset_style: none`, and a local `--preset`
-  attempt fails with `BACKEND_UNSUPPORTED` before touching the API. PVE
-  storage-native linked clones from a template are supported through
+* **Presets**: local qcow2/vmdk/raw preset images are uploaded with the PVE
+  multipart upload API as `content=import` to the storage configured by
+  `setup --import-storage <storage>` (default `local`; that storage must have
+  the Import content type enabled). The uploaded volume is then consumed with
+  `scsi0=<storage>:0,import-from=<import-volume>` and the temporary import
+  volume is deleted afterwards. This creates an independent imported disk, not
+  a linked clone (`preset_style: import-volume`, `sandbox_disks: true`). The
+  upload is streamed from the preset file (64 KiB chunks, 600 s timeout) and
+  the raw upload bytes match the registered preset digest in the fake test.
+  PVE storage-native linked clones from a template remain available through
   `--extra template=<vmid>`; `--extra import_from=<pve-volume>` lets PVE create
   a disk from a volume that already exists on the node (the CLI validates and
   sends `scsi0=<storage>:0,import-from=<source>`).
 * **Test evidence**: `pve_fake_smoke.ps1` asserts token encryption, setup,
   backend test/capabilities, create, configure/resize, start, noVNC URL, RFB
   PNG capture over WebSocket, input, suspend/resume state mapping, shutdown,
-  delete, and local-preset refusal. A live PVE cluster was not available for
-  an end-to-end validation.
+  delete, noVNC ticket/WebSocket handling, and multipart preset upload →
+  `import-from` scsi0 → temporary import-volume cleanup. A live PVE cluster was
+  not available for an end-to-end validation.
 
 ## Hyper-V backend (M7)
 

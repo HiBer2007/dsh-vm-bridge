@@ -172,7 +172,7 @@ function spawnKernel(kernelPath, tokens, options) {
 // Backend setup request handling (management UI -> kernel `setup`)
 // ---------------------------------------------------------------------------
 
-const SETUP_STRING_FIELDS = ['endpoint', 'token', 'node', 'storage', 'bridge']
+const SETUP_STRING_FIELDS = ['endpoint', 'token', 'node', 'storage', 'bridge', 'import-storage']
 const SETUP_BODY_LIMIT = 64 * 1024
 
 function invalidSetup(message) {

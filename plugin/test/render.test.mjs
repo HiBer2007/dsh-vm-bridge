@@ -281,7 +281,8 @@ test('the backend setup wizard renders PVE fields without echoing a token', () =
   assert.match(markup, /type="password"/)
   assert.match(markup, /id="dsvmb-setup-token"/)
   assert.match(markup, /type="checkbox"/)
-  for (const field of ['endpoint', 'node', 'storage', 'bridge']) {
+  assert.match(markup, /setup\.import_storage/)
+  for (const field of ['endpoint', 'node', 'storage', 'import-storage', 'bridge']) {
     assert.ok(markup.includes(`id="dsvmb-setup-${field}"`), `missing ${field} field`)
   }
   assert.match(markup, /vmms is not running/)

@@ -382,6 +382,7 @@ test('backend setup input is validated, translated to kernel flags and scrubbed'
     token: ' user@pam!test=secret-value ',
     node: ' pve-node-1 ',
     storage: ' local-lvm ',
+    'import-storage': ' local ',
     bridge: ' vmbr0 ',
     insecure: false,
   })
@@ -392,6 +393,7 @@ test('backend setup input is validated, translated to kernel flags and scrubbed'
     token: 'user@pam!test=secret-value',
     node: 'pve-node-1',
     storage: 'local-lvm',
+    'import-storage': 'local',
     bridge: 'vmbr0',
     insecure: false,
   })
@@ -409,6 +411,8 @@ test('backend setup input is validated, translated to kernel flags and scrubbed'
     'local-lvm',
     '--bridge',
     'vmbr0',
+    '--import-storage',
+    'local',
     '--insecure=0',
   ])
   assert.equal(
@@ -490,6 +494,7 @@ test('backend setup route persists PVE settings and never returns the token', as
         token: secret,
         node: 'pve-node-1',
         storage: 'local-zfs',
+        'import-storage': 'local',
         bridge: 'vmbr1',
         insecure: true,
       },

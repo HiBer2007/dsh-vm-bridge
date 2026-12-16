@@ -28,6 +28,8 @@ const state = {
   }]]),
   deleted: [],
   requests: [],
+  imports: new Map(),
+  importHistory: [],
 }
 
 function sendJson(res, status, payload) {
@@ -43,8 +45,33 @@ function readBody(req) {
   return new Promise(resolve => {
     const chunks = []
     req.on('data', chunk => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('end', () => resolve(Buffer.concat(chunks)))
   })
+}
+
+function parseMultipart(body, contentType) {
+  const header = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType ?? '')
+  if (!header) return []
+  const boundary = Buffer.from('--' + (header[1] ?? header[2]).trim())
+  const parts = []
+  let position = body.indexOf(boundary)
+  while (position >= 0) {
+    position += boundary.length
+    if (body.subarray(position, position + 2).toString('utf8') === '--') break
+    if (body.subarray(position, position + 2).toString('utf8') === '\r\n') position += 2
+    const headerEnd = body.indexOf('\r\n\r\n', position)
+    if (headerEnd < 0) break
+    const next = body.indexOf(boundary, headerEnd + 4)
+    if (next < 0) break
+    let end = next
+    if (end >= 2 && body[end - 2] === 13 && body[end - 1] === 10) end -= 2
+    const headers = body.subarray(position, headerEnd).toString('utf8')
+    const name = /name="([^"]+)"/.exec(headers)?.[1] ?? ''
+    const filename = /filename="([^"]*)"/.exec(headers)?.[1] ?? null
+    parts.push({ name, filename, data: body.subarray(headerEnd + 4, end) })
+    position = next
+  }
+  return parts
 }
 
 function upid(node, vmid, op) {
@@ -72,6 +99,8 @@ function handleApi(req, res, url, body) {
       vms: [...state.vms.values()],
       deleted: state.deleted,
       requests: state.requests,
+      imports: [...state.imports.values()],
+      importHistory: state.importHistory,
     })
     return
   }
@@ -80,16 +109,63 @@ function handleApi(req, res, url, body) {
     return
   }
   const path = url.pathname.replace(/^\/api2\/json/, '')
-  const form = new URLSearchParams(body)
-  state.requests.push({ method: req.method, path, body })
-
   let match
+  if (req.method === 'POST' &&
+      (match = path.match(/^\/nodes\/([^/]+)\/storage\/([^/]+)\/upload$/))) {
+    const bodyBuffer = Buffer.isBuffer(body) ? body : Buffer.from(String(body))
+    const parts = parseMultipart(bodyBuffer, req.headers['content-type'])
+    const content = parts.find(part => part.name === 'content' && part.filename === null)
+    const file = parts.find(part => part.name === 'filename' && part.filename !== null)
+    state.requests.push({ method: 'POST', path,
+      body: `<multipart ${bodyBuffer.length} bytes filename=${file?.filename ?? ''}>` })
+    if (!content || !file || content.data.toString('utf8') !== 'import') {
+      sendJson(res, 400, { data: null, errors: { filename: 'expected content=import and filename file part' } })
+      return
+    }
+    const filename = file.filename.replace(/[^A-Za-z0-9._-]/g, '_')
+    const volid = `${match[2]}:import/${filename}`
+    const imported = {
+      volid,
+      size: file.data.length,
+      sha256: crypto.createHash('sha256').update(file.data).digest('hex'),
+    }
+    state.imports.set(volid, imported)
+    state.importHistory.push(imported)
+    sendJson(res, 200, { data: upid(match[1], '0', 'imgcopy') })
+    return
+  }
+  const form = new URLSearchParams(Buffer.isBuffer(body) ? body.toString('utf8') : body)
+  state.requests.push({ method: req.method, path,
+    body: Buffer.isBuffer(body) ? body.toString('utf8') : body })
+
   if (req.method === 'GET' && path === '/nodes') {
     sendJson(res, 200, { data: [{ node: 'pve1', status: 'online' }] })
     return
   }
   if (req.method === 'GET' && path === '/cluster/nextid') {
     sendJson(res, 200, { data: String(state.nextid) })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/storage\/([^/]+)\/content$/)) &&
+      req.method === 'GET') {
+    const filter = url.searchParams.get('content')
+    const entries = [...state.imports.entries()]
+      .filter(([volid]) => volid.startsWith(`${match[2]}:import/`))
+      .filter(() => !filter || filter === 'import')
+      .map(([volid, item]) => ({
+        volid,
+        content: 'import',
+        format: volid.slice(volid.lastIndexOf('.') + 1),
+        size: item.size,
+      }))
+    sendJson(res, 200, { data: entries })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/storage\/([^/]+)\/content\/(.+)$/)) &&
+      req.method === 'DELETE') {
+    const volid = decodeURIComponent(match[3])
+    const existed = state.imports.delete(volid)
+    sendJson(res, existed ? 200 : 404, { data: null })
     return
   }
   if ((match = path.match(/^\/nodes\/([^/]+)\/tasks\/(.+)\/status$/))) {
@@ -348,6 +424,8 @@ const server = http.createServer(async (req, res) => {
       vms: [...state.vms.values()],
       deleted: state.deleted,
       requests: state.requests,
+      imports: [...state.imports.values()],
+      importHistory: state.importHistory,
     })
     return
   }

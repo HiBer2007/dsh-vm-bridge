@@ -434,6 +434,9 @@ Json cmd_setup(Context& ctx, const Args& args) {
       ctx.store->meta_set(backend_id + "." + key, *value);
     }
   }
+  if (const auto value = args.maybe("import-storage"); value && !value->empty()) {
+    ctx.store->meta_set(backend_id + ".import_storage", *value);
+  }
   if (args.has("insecure") || args.flag("insecure")) {
     ctx.store->meta_set(backend_id + ".insecure", args.flag("insecure") ? "1" : "0");
   }

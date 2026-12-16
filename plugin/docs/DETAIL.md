@@ -37,7 +37,7 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
 | VMware Workstation | VMX + `vmrun` | built-in loopback VNC via RFB | VNC pointer/keyboard | VNC | independent VMDK copy |
 | VirtualBox | `VBoxManage` + VDI | `screenshotpng`; VNC if its extension pack is installed | keyboard; mouse/VNC only with that extension pack | only with VNC extension pack | VDI differencing |
 | QEMU | `qemu-system-x86_64` + qcow2 | RFB/VNC | RFB pointer/keyboard | VNC | qcow2 backing |
-| Proxmox VE | HTTPS API + API token | RFB over PVE VNC WebSocket | RFB pointer/keyboard | noVNC URL/ticket | storage-native template clone; local image presets are refused |
+| Proxmox VE | HTTPS API + API token | RFB over PVE VNC WebSocket | RFB pointer/keyboard | noVNC URL/ticket | local image upload → `import-from`; storage-native template clone |
 | Windows Sandbox | `.wsb` + LogonCommand | not available | not available | not available | read-only mapped files |
 
 Capability flags, privilege requirements and unavailable reasons are always

@@ -38,14 +38,15 @@ adds a setup wizard. Choose a backend from the list (availability, capabilities
 and the kernel's reason are shown for each), fill the fields the backend needs,
 and save:
 
-* Proxmox VE: `endpoint`, API `token`, `node`, `storage`, `bridge`, `insecure`;
+* Proxmox VE: `endpoint`, API `token`, `node`, `storage`, `import-storage`
+  (Import-content storage for local preset uploads), `bridge`, `insecure`;
 * Hyper-V: optional `endpoint`;
 * QEMU / VMware / VirtualBox: optional `endpoint`;
 * other backends (for example `mock` or `windows-sandbox`): no remote fields.
 
 Saving posts JSON to the authenticated `POST /vm-bridge/backend/setup` route:
 `{ "backend": "<id>", "endpoint": "...", "token": "...", "node": "...",
-"storage": "...", "bridge": "...", "insecure": false }` (all fields except
+"storage": "...", "import-storage": "...", "bridge": "...", "insecure": false }` (all fields except
 `backend` are optional, and empty fields keep the current setting). The Host
 translates this into `vmbridge setup --backend <id> ...`, rejects malformed
 input before invoking the kernel, and returns `{ "ok": true, "data": ... }` or

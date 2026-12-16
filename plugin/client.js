@@ -624,6 +624,13 @@ window.__ModuleLoader__.load({
             hint: 'setup.optional',
           },
           {
+            name: 'import-storage',
+            type: 'text',
+            label: 'setup.import_storage',
+            placeholder: 'setup.placeholder_import_storage',
+            hint: 'setup.import_storage_hint',
+          },
+          {
             name: 'bridge',
             type: 'text',
             label: 'setup.bridge',

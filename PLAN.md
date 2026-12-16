@@ -236,7 +236,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | VMware Workstation | 本地 | none | 内嵌 VNC → RFB ✓ | 内嵌 VNC → RFB ✓ | VNC（回环） | 独立 VMDK 拷贝（copied-disk） |
 | VirtualBox | 本地 | none | controlvm screenshotpng ✓；检测到 VNC 扩展时 RFB ✓ | 默认键盘（keyboardputstring/scancode）；VNC 扩展包存在时鼠标+键盘 full | 默认无；VNC 扩展包存在时回环 VNC | VDI 差异介质 ✓ |
 | QEMU+VNC | 本地+远程（SSH，fake 验证） | none | RFB ✓ | RFB ✓ | VNC（本地或经 SSH 隧道） | 本地 qcow2 backing；远程模式禁用本地预设 |
-| PVE | 远程 | none（API Token） | VNC WebSocket → RFB ✓ | VNC WebSocket → RFB ✓ | noVNC URL + vncproxy ticket/password + websocket_url（PVE 网页登录仍需） | 本地镜像预设不支持；`--extra template=<vmid>` linked clone；`--extra import_from=<volume>` |
+| PVE | 远程 | none（API Token） | VNC WebSocket → RFB ✓ | VNC WebSocket → RFB ✓ | noVNC URL + vncproxy ticket/password + websocket_url（PVE 网页登录仍需） | 本地预设 multipart 上传 `content=import` → `import-from`（`--import-storage`，独立导入盘）；`--extra template=<vmid>` linked clone；`--extra import_from=<volume>` |
 | Windows Sandbox | 本地 | admin（M7 实测标注） | ✗ | ✗ | ✗ | 只读映射目录+启动脚本（模拟） |
 | mock | 本地(开发) | none | 测试 RFB 源 ✓ | ✓ | — | 假盘 |
 
@@ -458,7 +458,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | M5 | ✅ 2026-12-14 | 7 项 Node 测试全绿（含**与内核 MCP 目录的漂移比对**、真实工具调用打到 mock、投影折叠、参数翻译、命令/路由注册）；`install_bundle` → `application: applied`，`include:vm-bridge` 行 `fiberPhase: active`；宿主工具目录实测出现全部 **20 个 `vm_*` 工具**；`/vm-bridge/state` 与 `/vm-bridge/screenshot` 已挂载并对无 Cookie 请求返回 401（浏览器鉴权由 `connection.requestRejection` 把关）；沙箱 janitor 定时器与 `/vm`、`/vm-backend`、`/vm-grant` 命令已注册 |
 | M6 | ✅ 2026-12-14 | 12 项渲染测试全绿（react-dom/server：标记、沙箱倒计时定宽槽位与 `---` 占位、无画面后端的降级文案、常规机不显示弃用、6 个页签各自的行/空态、后端能力矩阵、授权与审计、格式化器边界）；**实机座位验证**：`cordis_inspect_query`(client `VmBridge`) 返回 `main` 槽含 `key: "vm-bridge"`、`sidebar.panellist` 含 `id: "vm-bridge"`（order 15，位于 schedules 与 docwrite 之间），6 页签与三条路由在册；`npm install` 后 `install_bundle` → `application: applied` 无告警 |
 | M7 | ✅ 2026-12-16（后端全部落地；Hyper-V 待在可用主机补实测） | 7 个后端全部为真实实现、无探测桩；VMware 17.6.4、VirtualBox 7.2.24、QEMU 11.1.4 真机 smoke 全通过；PVE 用 fake HTTPS API + VNC WebSocket 服务完成全链路测试；Windows Sandbox 仍只有替身覆盖（本机家庭版无功能）；Hyper-V 只有实现与不可用诊断路径（本机无 `vmms`/模块）。详见下方 M7 收尾记录 |
-| M8 | 🔶 2026-12-16（主体完成，部分真机验收待补） | 已落地 `vmbr-agent` + host client/CLI、VM 快照（mock/QEMU/VMware/VirtualBox/PVE/Hyper-V）、Hyper-V WMI 画面/键鼠与远程路径、VirtualBox 条件 VNC 扩展支持、QEMU over SSH 远程模式、PVE noVNC 票据与 `import_from`、插件后端设置向导/凭据录入、WebSocket 实时画面、CLI delegate 回退、`plugin/docs/DETAIL.md`。验证：unit 125/1155、9 项非 UAC CTest 全部通过、agent_smoke / agent_host_smoke、插件 28/28；真实 Hyper-V/PVE/SSH/VNC extpack 仍待补验，PVE 本地镜像 multipart 导入未实现（明确拒绝）。详见文末 M8 续作记录 |
+| M8 | 🔶 2026-12-16（主体完成，部分真机验收待补） | 已落地 `vmbr-agent` + host client/CLI、VM 快照（mock/QEMU/VMware/VirtualBox/PVE/Hyper-V）、Hyper-V WMI 画面/键鼠与远程路径、VirtualBox 条件 VNC 扩展支持、QEMU over SSH 远程模式、PVE noVNC 票据 / `import_from` / 本地预设 multipart 上传+import-from+清理、插件后端设置向导/凭据录入、WebSocket 实时画面、CLI delegate 回退、`plugin/docs/DETAIL.md`。验证：unit 125/1155、9 项非 UAC CTest 全部通过、agent_smoke / agent_host_smoke、插件 28/28；真实 Hyper-V/PVE/SSH/VNC extpack 仍待补验。详见文末 M8 续作记录 |
 
 **M0 环境探测结论（决定 M7 顺序）**：CMake 4.4.3 / Ninja 1.13.2 / MSVC VS2026 / MinGW GCC 16.2 均可用（选 MinGW+Ninja 为主构建，MSVC 兼容）；Hyper-V（vmms 运行中）与 Windows Sandbox 存在，**VirtualBox / VMware / QEMU 未安装，PVE 宿主 IP 待用户提供**。故 M7 顺序调整为：**Hyper-V → Windows Sandbox+sandbox-only → QEMU（需先安装）→ PVE（待提供宿主地址）→ VirtualBox → VMware**；未安装的后端只验收 `backend test` 诊断路径，并在交付报告标注。
 
@@ -492,7 +492,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 | VMware | VMX 生成、vmrun 电源、内嵌 loopback VNC、vdisk 磁盘、独立 VMDK 预设拷贝 | 真机 `vmware_smoke.ps1` 全部通过（含 `--extra guest_os=windows11-64`、截图 720×400 PNG、输入、暂停/恢复/停止、预设封盘/子盘启动/删除） |
 | VirtualBox | VBoxManage 生命周期、VDI 差分介质、screenshotpng + WIC 解码、键盘 scancode、预设 VDI 重新分配 UUID | 真机 `virtualbox_smoke.ps1` 全部通过（含 `--extra ostype=Windows11_64`、截图、键盘文本/按键/组合键、鼠标与远程拒绝、暂停/停止、预设封盘/差分盘启动/删除） |
 | QEMU | qcow2/backing、VNC/RFB、QMP、预设封盘；修复 RFB pixel-format max 字段为网络字节序；移除与 `-vnc` 冲突的 `-display none`；QMP 跨包缓冲并跳过事件 | 真机 `qemu_real_smoke.ps1` 全部通过（QEMU 11.1.4，截图 720×400 PNG、输入、QMP 暂停/恢复、停止/删除、qcow2 封盘 + backing 子盘启动/截图/删除）；fake-QEMU 测试继续通过 |
-| PVE | WinHTTP REST（API Token）、DPAPI `credentials.dat`、任务轮询、状态映射、`--extra template`；WinHTTP WebSocket 作为新的 `rfb::Transport` 承载 VNC | `pve_fake_smoke.ps1` 全部通过：setup/Token 不落明文、backend test、创建、配置/扩容、启动、noVNC URL、WebSocket RFB 截图、输入、暂停/恢复、关机、删除、本地镜像预设拒绝。**没有真实 PVE 集群可用于测试** |
+| PVE | WinHTTP REST（API Token）、DPAPI `credentials.dat`、任务轮询、状态映射、`--extra template`、multipart 上传 `content=import` + `import-from`；WinHTTP WebSocket 作为新的 `rfb::Transport` 承载 VNC | `pve_fake_smoke.ps1` 全部通过：setup/Token 不落明文、backend test、创建、配置/扩容、启动、noVNC URL、WebSocket RFB 截图、输入、暂停/恢复、关机、删除、本地预设上传（字节 SHA-256 校验）→ `scsi0=...import-from=...` → 临时 import 卷清理。**没有真实 PVE 集群可用于测试** |
 | Hyper-V | PowerShell 5.1 脚本 + `Invoke-Command` 远程包装；生命周期/配置/VHDX 差分/预设导出；能力 `screenshot:none`、`input:none`、`connect_info=vmconnect` | 本机无 `vmms`/模块，仅验证 `backend list/test` 报告不可用及诊断原因；**未在 Hyper-V 主机真机验证**，远程模式亦未验证 |
 | Windows Sandbox | 上一轮实现保持不变 | 仍仅替身/单测覆盖；家庭版无该可选功能 |
 
@@ -515,7 +515,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 3. **Hyper-V 原生画面/键鼠**：WMI v2 `GetVirtualSystemThumbnailImage` RGB565→BGRA 截图，`Msvm_Keyboard`/`Msvm_SyntheticMouse` 文本、按键、组合键、鼠标移动/点击/滚轮；纯函数单测、PowerShell 语法解析通过。远程 endpoint 使用远端 `C:\ProgramData\vmbridge` 目录（`hyperv.root` 可覆盖）、远程禁用本地预设。**无 Hyper-V 主机可实测**；远程大截图 base64 经 WinRM 可能受 `MaxEnvelopeSizekb` 限制。
 4. **VirtualBox 条件 VNC 扩展**：解析 `VBoxManage list extpacks`，检测到可用 VNC 扩展时新 VM 自动加 VRDE VNC（loopback），能力切换为 `input:full`/`remote_connect:true`；未检测到时保留 `screenshotpng`+键盘且鼠标/远程明确拒绝。本机 7.2.24 无 VNC 扩展，扩展路径仅有解析单测 + fake VBoxManage 命令验证，未真机跑 VRDE。
 5. **QEMU over SSH**：`setup --backend qemu --endpoint user@host[:port]`（也接受 `ssh://`、IPv6）；本地 `ssh.exe` 双端口转发远程 VNC/QMP；远程 `qemu-img create`、QEMU 后台启动、QMP 状态/暂停/停止、快照、configure 扩容、destroy；远程禁用本地预设与 ISO 本地路径、禁用 WHPX；fake SSH 端到端跑通 create→start→screen→input→pause/resume→snapshot→stop→configure→restart→delete（真实 QEMU 11.1.4 进程在本地假 SSH 后方）。真实远端主机/真实 OpenSSH 认证未实测。
-6. **PVE 连接票据**：运行中 VM 的 `connect_info` 返回 vncproxy ticket、port、password、`websocket_url` 与 PVE web noVNC URL；ticket/password 不落持久化/审计；停止的 VM 不调用 vncproxy。`--extra import_from=<pve-volume>` 将 PVE 节点上已有卷作为 `scsi0=...import-from=...` 创建；`--extra template=<vmid>` 增强为模板校验+linked clone+配置应用；本地 `--preset` 仍明确 `BACKEND_UNSUPPORTED`（未实现 multipart 上传/导入）。
+6. **PVE 连接票据**：运行中 VM 的 `connect_info` 返回 vncproxy ticket、port、password、`websocket_url` 与 PVE web noVNC URL；ticket/password 不落持久化/审计；停止的 VM 不调用 vncproxy。`--extra import_from=<pve-volume>` 将 PVE 节点上已有卷作为 `scsi0=...import-from=...` 创建；`--extra template=<vmid>` 增强为模板校验+linked clone+配置应用。**本地 `--preset` 已实现**：`setup --import-storage <storage>`（默认 `local`，需 Import 内容类型）配置导入存储；对 qcow2/vmdk/raw 预设文件以 winhttp 流式 multipart 上传 `content=import`，等待 UPID 任务后查 storage content 得到卷 id，创建 VM 时用 `scsi0=<storage>:0,import-from=<volid>`，创建成功后/失败回滚时尽力删除临时 import 卷；能力为 `sandbox_disks:true` / `preset_style:"import-volume"`（独立导入盘，不是 linked clone）。pve_fake_server 已实现 multipart 上传、content 列表与删除，pve_fake_smoke 新增“上传→scsi0 import-from→字节 SHA-256 校验→临时卷清空”检查。
 7. **插件体验**：Backend 页新增可操作设置向导（后端列表、PVE endpoint/token/node/storage/bridge/insecure，Hyper-V endpoint，QEMU/VMware/VirtualBox endpoint；token 不进入 React state/响应，Host 清空 command/redacts token）；`POST /vm-bridge/backend/setup` 有鉴权+输入校验。监视页通过 `GET /vm-bridge/screenshot/stream` WebSocket（`registerUpgrade` + 依赖零的 `plugin/screenshot-stream.js` RFC6455 帧）推送 PNG，HTTP screenshot 仍作 fallback；Host/Render/stream 测试共 28 项通过。UI 交互未在真实浏览器中目视验证。
 8. **CLI delegate 回退**：`privilege elevate --mode delegate` 不再抛占位错误；独立内核无 harness shell 时回退为一次 `uac-self` 并在输出 `requested_mode/fallback/note` 说明，DSH 插件自己的 delegate 路径保持原实现。
 9. **文档**：新增 `plugin/docs/DETAIL.md` 和 `src/agent/README.md`，更新根 README、kernel README、plugin README、locale meta.detail。
@@ -523,7 +523,7 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 **真机/外部依赖验收缺口（不是未写的占位，但需在合适环境补验）**
 
 - Hyper-V 的 WMI 截图/键鼠、Checkpoint 快照与远程 WinRM 路径（本机 Home 无 `vmms`）。
-- 真实 PVE 集群的 API/VNC/模板克隆/import_from；PVE 本地镜像 multipart 上传+导入未写，仍以清晰 `BACKEND_UNSUPPORTED` 拒绝。
+- 真实 PVE 集群的 API/VNC/模板克隆/import_from；本地镜像 multipart 上传+导入已实现并通过 fake PVE 的字节级校验，但需要真实 PVE 的 `import` content 存储和 import-from 版本兼容性验证（PVE 8+ 新接口）。
 - 真实 OpenSSH 远程 POSIX QEMU 主机（目前 fake SSH + 真实 QEMU 进程验证）；真实远端 `ssh.exe` 认证/首连/非默认 meta 根目录未实测。
 - 安装 VNC 扩展包后的 VirtualBox VRDE/RFB 鼠标输入与远程控制台（本机无该扩展，未安装外部组件）。
 - 真实 Hyper-V/VMware guest 内的 `vmbr-agent` 端口转发、真实鼠标/键盘点击注入（只做验证与安全 no-op 测过）和计划任务注册分支。

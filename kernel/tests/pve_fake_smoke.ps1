@@ -71,7 +71,8 @@ try {
 
   Check 'setup stores the endpoint/token and reports PVE available' {
     $r = Invoke-Vmbridge @('setup', '--backend', 'pve', '--endpoint', $script:Endpoint,
-      '--token', $script:Token, '--node', 'pve1', '--insecure')
+      '--token', $script:Token, '--node', 'pve1', '--insecure',
+      '--import-storage', 'local')
     $credText = Get-Content -LiteralPath (Join-Path $script:Root 'credentials.dat') -Raw
     $r.exit -eq 0 -and $r.json.data.active_backend -eq 'pve' -and
       $r.json.data.backend.available -eq $true -and
@@ -79,17 +80,17 @@ try {
       $credText -notmatch [regex]::Escape($script:Token)
   }
 
-  Check 'backend test passes and advertises VNC capabilities without local presets' {
+  Check 'backend test passes and advertises VNC plus local preset import' {
     $r = Invoke-Vmbridge @('backend', 'test', '--backend', 'pve')
     $caps = $r.json.data.capabilities
     $r.exit -eq 0 -and $r.json.data.passed -eq $true -and
       $caps.screenshot -eq 'full' -and $caps.input -eq 'full' -and
-      $caps.sandbox_disks -eq $false -and $caps.remote_connect -eq $true -and
-      $caps.snapshot -eq $true -and $caps.preset_style -eq 'none' -and
+      $caps.sandbox_disks -eq $true -and $caps.remote_connect -eq $true -and
+      $caps.snapshot -eq $true -and $caps.preset_style -eq 'import-volume' -and
       $caps.extra.note -match 'template=<template vmid>' -and
       $caps.extra.note -match 'import_from=' -and
-      $caps.extra.note -match 'sandbox_disks=false' -and
-      $caps.extra.note -match 'BACKEND_UNSUPPORTED'
+      $caps.extra.note -match 'import-storage' -and
+      $caps.extra.note -match 'multipart'
   }
 
   $vmId = $null
@@ -325,16 +326,40 @@ try {
       $after -eq $before
   }
 
-  Check 'local preset disks are refused for PVE instead of pretending to clone' {
-    $image = Join-Path $script:Root 'dummy.img'
-    Set-Content -LiteralPath $image -Value 'not a real disk' -Encoding ascii
+  Check 'local preset images upload to PVE import storage, import into scsi0, and clean up' {
+    $image = Join-Path $script:Root 'pve-preset.qcow2'
+    $bytes = [byte[]](81, 70, 73, 251, 0, 1, 2, 3, 65, 66, 10, 13, 255, 128, 0, 99)
+    [System.IO.File]::WriteAllBytes($image, $bytes)
     $register = Invoke-Vmbridge @('preset', 'register', '--id', 'tools:pve-base',
-      '--title', 'PVE base', '--summary', 'local image', '--detail', 'should not clone',
-      '--file', $image, '--format', 'vmdk', '--compat', 'pve')
+      '--title', 'PVE base', '--summary', 'local qcow2 image', '--detail',
+      'upload via import content', '--file', $image, '--format', 'qcow2',
+      '--compat', 'pve')
+    if ($register.exit -ne 0) { throw "PVE preset register failed: $($register.raw)" }
     $create = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-preset', '--disposition',
       'sandbox', '--expire-at', '+1h', '--preset', 'tools:pve-base')
-    $register.exit -eq 0 -and $create.exit -eq 1 -and
-      $create.json.error.code -eq 'BACKEND_UNSUPPORTED'
+    if ($create.exit -ne 0) { throw "PVE preset create failed: $($create.raw)" }
+    $state = Get-FakeState
+    $vm = $state.vms | Where-Object { $_.name -eq 'pve-preset' } | Select-Object -First 1
+    $uploadCall = @($state.requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -eq '/nodes/pve1/storage/local/upload'
+    }) | Select-Object -Last 1
+    $createCall = @($state.requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -eq '/nodes/pve1/qemu'
+    }) | Select-Object -Last 1
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $expectedSha = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
+    $sha.Dispose()
+    $uploaded = @($state.importHistory | Select-Object -Last 1)
+    $ok = $null -ne $vm -and $null -ne $uploadCall -and $null -ne $createCall -and
+      $vm.scsi0 -match '^local-lvm:0,import-from=local:import/vmbridge-[0-9a-zA-Z]+\.qcow2$' -and
+      $createCall.body -match 'import-from' -and
+      $uploaded.Count -eq 1 -and $uploaded[0].size -eq $bytes.Length -and
+      $uploaded[0].sha256 -eq $expectedSha -and @($state.imports).Count -eq 0
+    $delete = Invoke-Vmbridge @('vm', 'delete', '--id', $create.json.data.id)
+    if (-not $ok) {
+      throw "preset import assertions failed: scsi0=$($vm.scsi0) upload=$($uploadCall.body) uploads=$(@($state.importHistory).Count) history=$($uploaded | ConvertTo-Json -Compress) remaining=$(@($state.imports).Count) delete=$($delete.exit)"
+    }
+    return $delete.exit -eq 0
   }
 } finally {
   try {

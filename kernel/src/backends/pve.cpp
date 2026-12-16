@@ -41,6 +41,7 @@ struct PveConfig {
   std::string node;
   std::string storage = "local-lvm";
   std::string bridge = "vmbr0";
+  std::string import_storage = "local";
 };
 
 PveConfig load_config(const BackendEnv& env) {
@@ -51,6 +52,7 @@ PveConfig load_config(const BackendEnv& env) {
     config.node = env.store->meta_get("pve.node");
     config.storage = env.store->meta_get("pve.storage", "local-lvm");
     config.bridge = env.store->meta_get("pve.bridge", "vmbr0");
+    config.import_storage = env.store->meta_get("pve.import_storage", "local");
   }
   while (!config.endpoint.empty() && config.endpoint.back() == '/') {
     config.endpoint.pop_back();
@@ -274,6 +276,159 @@ Json pve_call(const BackendEnv& env, const std::string& method,
   return document;
 }
 
+// PVE's upload endpoint accepts exactly two multipart parts: the text field
+// "content" (import for VM disk images) and a file part named "filename".
+// The file is streamed with WinHttpWriteData so a multi-GB preset is not loaded
+// into memory. The caller waits for the returned UPID with wait_task().
+Json pve_upload_file(const BackendEnv& env, const std::string& node,
+                     const std::string& storage, const std::string& content,
+                     const std::string& filename, const std::string& local_path) {
+  const PveConfig config = load_config(env);
+  if (config.endpoint.empty() || config.token.empty()) {
+    fail(ErrorCode::BackendUnavailable,
+         "PVE needs both an endpoint and an API token before uploading a preset",
+         {{"backend", "pve"}});
+  }
+  const auto file_path = path_from_utf8(local_path);
+  std::error_code ec;
+  const std::uintmax_t file_size = std::filesystem::file_size(file_path, ec);
+  if (ec) {
+    fail(ErrorCode::NotFound, "Cannot read the preset image for PVE upload",
+         {{"path", local_path}, {"reason", ec.message()}});
+  }
+  std::ifstream input(file_path, std::ios::binary);
+  if (!input) {
+    fail(ErrorCode::NotFound, "Cannot open the preset image for PVE upload",
+         {{"path", local_path}});
+  }
+
+  std::string safe_name;
+  for (const char c : filename) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    safe_name += ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+                  (byte >= '0' && byte <= '9') || c == '.' || c == '-' || c == '_')
+                     ? c
+                     : '_';
+  }
+  if (safe_name.empty()) safe_name = "vmbridge-image";
+
+  const std::string boundary = "----vmbridge-" + text::new_id(24);
+  const std::string prefix =
+      "--" + boundary +
+      "\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\n" + content +
+      "\r\n--" + boundary +
+      "\r\nContent-Disposition: form-data; name=\"filename\"; filename=\"" +
+      safe_name + "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+  const std::string suffix = "\r\n--" + boundary + "--\r\n";
+
+  const std::uintmax_t total = prefix.size() + file_size + suffix.size();
+  if (total > 0xFFFFFFFFULL) {
+    fail(ErrorCode::BackendUnsupported,
+         "The preset image is too large for a single PVE upload request",
+         {{"bytes", file_size}});
+  }
+
+  const std::string path = "/nodes/" + url_encode(node) + "/storage/" +
+                           url_encode(storage) + "/upload";
+  const Url url = parse_endpoint(config.endpoint);
+  const std::string request_path = text::to_utf8(url.base_path) + "/api2/json" + path;
+  const std::wstring wpath = text::to_wide(request_path);
+
+  WinHttpHandle session(::WinHttpOpen(L"vmbridge/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+  if (!session.valid()) {
+    fail(ErrorCode::BackendError, "WinHttpOpen failed",
+         {{"last_error", ::GetLastError()}});
+  }
+  (void)::WinHttpSetTimeouts(session.handle, 5000, 5000, 600000, 600000);
+  WinHttpHandle connection(::WinHttpConnect(session.handle, url.host.c_str(), url.port, 0));
+  if (!connection.valid()) {
+    fail(ErrorCode::BackendError, "Cannot connect to the PVE endpoint",
+         {{"endpoint", config.endpoint}, {"last_error", ::GetLastError()}});
+  }
+  WinHttpHandle request(::WinHttpOpenRequest(
+      connection.handle, L"POST", wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
+      WINHTTP_DEFAULT_ACCEPT_TYPES, url.https ? WINHTTP_FLAG_SECURE : 0));
+  if (!request.valid()) {
+    fail(ErrorCode::BackendError, "WinHttpOpenRequest failed for the PVE upload",
+         {{"last_error", ::GetLastError()}});
+  }
+  apply_security(request, config.insecure);
+
+  const std::string header_utf8 =
+      "Authorization: PVEAPIToken=" + config.token +
+      "\r\nAccept: application/json\r\nContent-Type: multipart/form-data; boundary=" +
+      boundary + "\r\n";
+  const std::wstring headers = text::to_wide(header_utf8);
+  const DWORD total_length = static_cast<DWORD>(total);
+  if (::WinHttpSendRequest(request.handle, headers.c_str(),
+                           static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0,
+                           total_length, 0) == 0) {
+    fail(ErrorCode::BackendError, "PVE upload failed to send the request headers",
+         {{"path", path}, {"last_error", ::GetLastError()}});
+  }
+  auto write_chunk = [&](const char* data, std::size_t size) {
+    DWORD written = 0;
+    if (size == 0) return;
+    if (::WinHttpWriteData(request.handle, data, static_cast<DWORD>(size), &written) == 0 ||
+        written != size) {
+      fail(ErrorCode::BackendError, "PVE upload failed while streaming the image",
+           {{"path", path}, {"last_error", ::GetLastError()}});
+    }
+  };
+  write_chunk(prefix.data(), prefix.size());
+  std::vector<char> buffer(64 * 1024);
+  while (input) {
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    const std::streamsize got = input.gcount();
+    if (got > 0) write_chunk(buffer.data(), static_cast<std::size_t>(got));
+  }
+  if (!input.eof()) {
+    fail(ErrorCode::NotFound, "Failed while reading the preset image for PVE upload",
+         {{"path", local_path}});
+  }
+  write_chunk(suffix.data(), suffix.size());
+  if (::WinHttpReceiveResponse(request.handle, nullptr) == 0) {
+    fail(ErrorCode::BackendError, "PVE upload response failed",
+         {{"path", path}, {"last_error", ::GetLastError()}});
+  }
+  DWORD status = 0;
+  DWORD status_size = sizeof(status);
+  if (::WinHttpQueryHeaders(request.handle,
+                            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                            WINHTTP_NO_HEADER_INDEX) == 0) {
+    fail(ErrorCode::BackendError, "Cannot read the PVE upload HTTP status",
+         {{"last_error", ::GetLastError()}});
+  }
+  std::string response;
+  for (;;) {
+    DWORD available = 0;
+    if (::WinHttpQueryDataAvailable(request.handle, &available) == 0) break;
+    if (available == 0) break;
+    std::string chunk(available, '\0');
+    DWORD read = 0;
+    if (::WinHttpReadData(request.handle, chunk.data(), available, &read) == 0) break;
+    chunk.resize(read);
+    response += chunk;
+  }
+  if (status < 200 || status >= 300) {
+    fail(ErrorCode::BackendError,
+         "PVE upload returned HTTP " + std::to_string(status) + " for " + path,
+         {{"status", status}, {"path", path}, {"body", response},
+          {"import_storage", storage}});
+  }
+  Json document;
+  try {
+    document = Json::parse(response);
+  } catch (...) {
+    fail(ErrorCode::BackendError, "PVE upload returned malformed JSON",
+         {{"path", path}, {"body", response}});
+  }
+  if (document.is_object() && document.contains("data")) return document["data"];
+  return document;
+}
+
 std::string endpoint_url(const PveConfig& config) {
   std::string base = config.endpoint;
   while (!base.empty() && base.back() == '/') base.pop_back();
@@ -350,6 +505,28 @@ void wait_task(const BackendEnv& env, const std::string& node, const std::string
 
 std::string task_from(const Json& data) {
   return data.is_string() ? data.get<std::string>() : std::string();
+}
+
+// Remove an import volume created by create_child_disk() after it has been
+// copied into the VM disk. Only volumes under the configured import storage
+// are touched, and cleanup is best-effort so a successful VM creation is not
+// rolled back just because PVE refused to delete the temporary upload.
+void remove_import_volume(const BackendEnv& env, const std::string& node,
+                          const PveConfig& config, const std::string& volume) {
+  const std::size_t colon = volume.find(':');
+  if (colon == std::string::npos) return;
+  const std::string storage = volume.substr(0, colon);
+  if (storage != config.import_storage) return;
+  if (volume.compare(colon + 1, 7, "import/") != 0) return;
+  try {
+    const Json data =
+        pve_call(env, "DELETE", "/nodes/" + url_encode(node) + "/storage/" +
+                                    url_encode(storage) + "/content/" +
+                                    url_encode(volume),
+                 Json::object());
+    wait_task(env, node, task_from(data), 60000);
+  } catch (const Error&) {
+  }
 }
 
 std::string mapped_status(const Json& current) {
@@ -659,10 +836,10 @@ class PveBackend final : public Backend {
     caps.configure = true;
     caps.snapshot = true;
     caps.remote_connect = true;
-    caps.sandbox_disks = false;
+    caps.sandbox_disks = true;
     caps.screenshot = ScreenshotLevel::Full;
     caps.input = InputLevel::Full;
-    caps.preset_style = "none";
+    caps.preset_style = "import-volume";
     caps.extra = Json{
         {"note", "PVE HTTPS API (API token stored with DPAPI) with qemu snapshots, "
                  "rollback and RFB over the PVE VNC WebSocket. Options: --extra "
@@ -673,11 +850,13 @@ class PveBackend final : public Backend {
                  "scsi0 for an image already available to PVE (requires a PVE "
                  "version/storage with import support, e.g. an import-content "
                  "volume such as local:import/disk.qcow2). Local --preset image "
-                 "files are NOT uploaded, imported or cloned by this backend "
-                 "(sandbox_disks=false): import the image into PVE first, either "
-                 "as a template for template= or as import content for "
-                 "import_from=, then retry without --preset. A --preset attempt "
-                 "is refused with BACKEND_UNSUPPORTED."}};
+                 "files are uploaded as multipart content=import to the storage "
+                 "named by `setup --import-storage <storage>` (default local; it "
+                 "must have the Import content type enabled), then imported into "
+                 "scsi0 with import-from and the temporary import volume is "
+                 "removed. PVE import supports qcow2/vmdk/raw; this is an "
+                 "independent imported disk, not a linked clone. Exporting a VM "
+                 "to a local preset is not supported."}};
     return caps;
   }
 
@@ -687,15 +866,6 @@ class PveBackend final : public Backend {
   }
 
   std::string create(const BackendEnv& env, const VmSpec& spec) override {
-    if (!spec.preset_id.empty() || spec.extra.contains("disk_path") ||
-        spec.extra.contains("preset_id")) {
-      fail(ErrorCode::BackendUnsupported,
-           "PVE cannot attach a local preset image file. Import the image into PVE "
-           "storage first, then create with --extra template=<template vmid> "
-           "(linked clone) or --extra import_from=<pve volume or node path>; "
-           "--preset is not supported by this backend",
-           {{"backend", id()}, {"preset_id", spec.preset_id}});
-    }
     const PveConfig config = load_config(env);
     std::string reason;
     if (!available(&reason)) {
@@ -707,6 +877,34 @@ class PveBackend final : public Backend {
            "PVE --iso expects a Proxmox volume id such as local:iso/image.iso, not a "
            "local Windows path",
            {{"iso", spec.iso}});
+    }
+    std::string uploaded_volume;
+    if (const auto it = spec.extra.find("disk_path"); it != spec.extra.end()) {
+      if (!it->is_string()) {
+        fail(ErrorCode::InvalidArgument,
+             "PVE preset upload produced no import volume id",
+             {{"option", "disk_path"}});
+      }
+      uploaded_volume = text::trim(it->get<std::string>());
+      for (const char raw_char : uploaded_volume) {
+        const unsigned char c = static_cast<unsigned char>(raw_char);
+        if (c < 0x20 || c == 0x7f || c == ',') {
+          uploaded_volume.clear();
+          break;
+        }
+      }
+      if (uploaded_volume.empty()) {
+        fail(ErrorCode::InvalidArgument,
+             "PVE preset upload produced an invalid import volume id",
+             {{"option", "disk_path"}});
+      }
+    }
+    if (!spec.preset_id.empty() && uploaded_volume.empty()) {
+      fail(ErrorCode::BackendUnsupported,
+           "PVE could not use the local preset because no import volume was "
+           "uploaded; re-run `vm create --preset` after checking the import "
+           "storage configuration",
+           {{"backend", id()}, {"preset_id", spec.preset_id}});
     }
     auto numeric_vmid = [](const Json& value, const char* option) {
       std::string raw;
@@ -766,6 +964,19 @@ class PveBackend final : public Backend {
            {{"template", template_id}, {"import_from", import_from}});
     }
     const std::string node = resolve_node(env, config, spec.extra);
+    if (!uploaded_volume.empty() && !template_id.empty()) {
+      remove_import_volume(env, node, config, uploaded_volume);
+      fail(ErrorCode::InvalidArgument,
+           "PVE --preset and --extra template cannot be combined",
+           {{"preset_id", spec.preset_id}, {"template", template_id}});
+    }
+    if (!uploaded_volume.empty() && !import_from.empty()) {
+      remove_import_volume(env, node, config, uploaded_volume);
+      fail(ErrorCode::InvalidArgument,
+           "PVE --preset and --extra import_from cannot be combined",
+           {{"preset_id", spec.preset_id}, {"import_from", import_from}});
+    }
+    if (!uploaded_volume.empty()) import_from = uploaded_volume;
     // Check the source before asking for a new VMID: a failed validation must
     // not trigger a cleanup DELETE for an ID that was never allocated.
     if (!template_id.empty()) {
@@ -848,6 +1059,10 @@ class PveBackend final : public Backend {
       record["preset_id"] = spec.preset_id;
       record["created_at"] = text::now_iso8601();
       save_record(env, ref, record);
+      if (!uploaded_volume.empty()) {
+        remove_import_volume(env, node, config, uploaded_volume);
+        uploaded_volume.clear();
+      }
       return ref;
     } catch (...) {
       try {
@@ -856,6 +1071,9 @@ class PveBackend final : public Backend {
                                    Json{{"purge", 1}});
         (void)data;
       } catch (const Error&) {
+      }
+      if (!uploaded_volume.empty()) {
+        remove_import_volume(env, node, config, uploaded_volume);
       }
       throw;
     }
@@ -1108,14 +1326,56 @@ class PveBackend final : public Backend {
     }
   }
 
-  std::string create_child_disk(const BackendEnv& env, const std::string&,
-                                const std::string&) override {
-    (void)env;
-    fail(ErrorCode::BackendUnsupported,
-         "PVE does not attach or upload local preset image files; import the image "
-         "into PVE storage first, then use --extra template=<template vmid> for a "
-         "linked clone or --extra import_from=<pve volume or node path>",
-         {{"backend", id()}});
+  std::string create_child_disk(const BackendEnv& env, const std::string& parent_path,
+                                const std::string& child_path) override {
+    (void)child_path;
+    const PveConfig config = load_config(env);
+    std::string reason;
+    if (!available(&reason)) {
+      fail(ErrorCode::BackendUnavailable, "PVE is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}, {"available", false}});
+    }
+    std::string extension = path_from_utf8(parent_path).extension().string();
+    extension = text::to_lower(extension);
+    if (extension == ".img") extension = ".raw";
+    if (extension != ".qcow2" && extension != ".vmdk" && extension != ".raw") {
+      fail(ErrorCode::BackendUnsupported,
+           "PVE import supports qcow2, vmdk and raw disk images; this preset has "
+           "extension '" + extension + "' and cannot be uploaded",
+           {{"backend", id()}, {"parent", parent_path}, {"extension", extension}});
+    }
+    const std::string node = resolve_node(env, config, Json::object());
+    const std::string filename = "vmbridge-" + text::new_id(16) + extension;
+    const Json upload = pve_upload_file(env, node, config.import_storage, "import",
+                                        filename, parent_path);
+    std::string volume = config.import_storage + ":import/" + filename;
+    try {
+      wait_task(env, node, task_from(upload), 1800000);
+      // PVE normally keeps the safe upload filename. Look it up through the
+      // storage content API in case the server normalized or shortened it.
+      const Json content = pve_call(
+          env, "GET", "/nodes/" + url_encode(node) + "/storage/" +
+                          url_encode(config.import_storage) + "/content",
+          Json{{"content", "import"}});
+      if (content.is_array()) {
+        for (const auto& entry : content) {
+          if (!entry.is_object()) continue;
+          const std::string volid = entry.value("volid", std::string());
+          if (volid == volume) break;
+          if (volid.size() > filename.size() &&
+              volid.compare(volid.size() - filename.size(), filename.size(), filename) ==
+                  0 &&
+              volid.rfind(config.import_storage + ":import/", 0) == 0) {
+            volume = volid;
+            break;
+          }
+        }
+      }
+    } catch (...) {
+      remove_import_volume(env, node, config, volume);
+      throw;
+    }
+    return volume;
   }
 
   bool supports_screen() const override { return true; }
