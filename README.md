@@ -69,15 +69,15 @@ DSH → **Plugins** → **Add plugin** 选择本仓库的 `plugin/` 目录（或
 | [design/icon-candidates/](design/icon-candidates/preview.svg) | 工具/插件图标候选 A–D（线条风格；已选定 B 层叠窗口） |
 | [kernel/](kernel/README.md) | C++20 Kernel、CLI、MCP、RFB 客户端/测试服务端与各后端实现 |
 | [plugin/](plugin/index.js) | DSH 插件包 `@local/dsh-vm-bridge`：Host 工具/投影/路由 + Client 六页签面板 |
-| [LICENSE](LICENSE) / [LICENSE.CN](LICENSE.CN) | OIHS 1.1 英文正式文本 / 中文译本 |
+| [LICENSE](LICENSE) / [LICENSE.CN](LICENSE.CN) | OIHS 1.2 英文正式文本 / 中文译本 |
 
 ## 许可证
 
-本项目采用 **OH IT'S HiBer'S SHIT 私有许可证（OIHS）版本 1.1**。OIHS 是私有、源码可用的许可证，不是开源许可证，不向公众授予使用许可。
+本项目采用 **OH IT'S HiBer'S SHIT 私有许可证（OIHS）版本 1.2**。OIHS 是私有、源码可用的许可证，不是开源许可证，不向公众授予使用许可。
 
-除 OIHS 1.1 明确允许的情形外，任何使用均须取得单独的书面 OIHS-UAL；商业使用须取得明确允许商业使用的 UAL。官方发布的二进制发行文件可无需 UAL 用于非商业用途。贡献受 OIHS-CLA 管辖（参见 https://github.com/HiBer2007/OIHS）。
+除 OIHS 1.2 明确允许的情形外，任何使用均须取得单独的书面 OIHS-UAL；商业使用须取得明确允许商业使用的 UAL。官方发布的二进制发行文件可无需 UAL 用于非商业用途。贡献受 OIHS-CLA 管辖（参见 https://github.com/HiBer2007/OIHS）。
 
 - 英文正式文本：[LICENSE](LICENSE)
 - 中文译本：[LICENSE.CN](LICENSE.CN)
 
-SPDX-License-Identifier: LicenseRef-OIHS-1.1
+SPDX-License-Identifier: LicenseRef-OIHS-1.2
