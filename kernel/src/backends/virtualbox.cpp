@@ -2,9 +2,12 @@
 // Copyright (C) 2026 HiBer2007
 //
 // Oracle VirtualBox backend. VBoxManage performs lifecycle, storage and media
-// work. The VM's VRDE VNC module is enabled on loopback, and the kernel's RFB
-// client provides screen capture and input. Presets are consumed as VDI
-// differencing media, so the read-only preset file is never written.
+// work. When the host has the VNC extension pack installed, each created VM's
+// VRDE VNC module is enabled on loopback and the kernel's RFB client provides
+// screen capture, full input and remote console info. Without the extension
+// pack the backend degrades to VBoxManage screenshotpng + keyboard-only input.
+// Presets are consumed as VDI differencing media, so the read-only preset file
+// is never written.
 
 #include <windows.h>
 
@@ -14,20 +17,80 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <vector>
 
 #include "backends/common.hpp"
+#include "backends/vnc.hpp"
 #include "core/paths.hpp"
 #include "core/store.hpp"
 #include "rfb/keysym.hpp"
 #include "util/error.hpp"
+#include "util/net.hpp"
 #include "util/png.hpp"
 #include "util/process.hpp"
 #include "util/text.hpp"
 
 namespace vmb {
+
+namespace vbox {
+
+// Pure parser for the output of `VBoxManage list extpacks`. Installed extension
+// packs are printed as blocks introduced by "Pack no. N: <name>", followed by
+// fields such as "Name: ..." / "VRDE Module: ..." / "Usable: true|false".
+//
+// A VNC pack is recognised by its pack name ("Pack no. 0: VNC", including
+// variants such as "VNC Extension Pack"), by a "Name: VNC" field, or by a
+// "VRDE Module: VNC" field. Only those identity fields are inspected: the
+// free-text Description of an unrelated pack may mention VNC without providing
+// the VNC VRDE module. A block explicitly reported as "Usable: false" cannot
+// serve VRDE and is ignored.
+//
+// Defined with external linkage (no header) so the unit tests can bind
+// directly to the implementation used by the probe. No VirtualBox install is
+// needed to exercise the parser.
+bool has_vnc_extpack(const std::string& output) {
+  std::vector<std::vector<std::string>> packs;
+  std::vector<std::string> current;
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    const std::string trimmed = text::trim(line);
+    if (trimmed.empty()) continue;
+    if (text::to_lower(trimmed).rfind("pack no.", 0) == 0 && !current.empty()) {
+      packs.push_back(std::move(current));
+      current.clear();
+    }
+    current.push_back(trimmed);
+  }
+  if (!current.empty()) packs.push_back(std::move(current));
+  for (const auto& pack : packs) {
+    bool is_vnc = false;
+    bool usable = true;
+    for (const auto& entry : pack) {
+      const auto colon = entry.find(':');
+      if (colon == std::string::npos) continue;
+      const std::string key = text::to_lower(text::trim(entry.substr(0, colon)));
+      const std::string value =
+          text::to_lower(text::trim(entry.substr(colon + 1)));
+      if (key.rfind("pack no.", 0) == 0) {
+        if (value.find("vnc") != std::string::npos) is_vnc = true;
+      } else if (key == "name") {
+        if (value.find("vnc") != std::string::npos) is_vnc = true;
+      } else if (key == "vrde module") {
+        if (value.find("vnc") != std::string::npos) is_vnc = true;
+      } else if (key == "usable") {
+        if (value == "false" || value == "no" || value == "0") usable = false;
+      }
+    }
+    if (is_vnc && usable) return true;
+  }
+  return false;
+}
+
+}  // namespace vbox
 
 namespace {
 
@@ -180,6 +243,102 @@ std::string wait_state(const Tools& tools, const std::string& name,
   return last;
 }
 
+std::string unquote_vbox_value(const std::string& raw) {
+  std::string value = text::trim(raw);
+  if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+    value = value.substr(1, value.size() - 2);
+    std::string unescaped;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+      if (value[index] == '\\' && index + 1 < value.size() &&
+          (value[index + 1] == '"' || value[index + 1] == '\\')) {
+        unescaped.push_back(value[index + 1]);
+        ++index;
+      } else {
+        unescaped.push_back(value[index]);
+      }
+    }
+    value = std::move(unescaped);
+  }
+  return value;
+}
+
+struct VBoxSnapshotEntry {
+  std::string name;
+  std::string uuid;
+  std::string description;
+};
+
+std::vector<VBoxSnapshotEntry> parse_snapshot_list(const std::string& output) {
+  std::vector<VBoxSnapshotEntry> entries;
+  std::map<std::string, std::size_t> by_suffix;
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    line = text::trim(line);
+    const auto equals = line.find('=');
+    if (equals == std::string::npos) continue;
+    const std::string key = text::trim(line.substr(0, equals));
+    const std::string value = unquote_vbox_value(line.substr(equals + 1));
+    const auto suffix_for = [&](const std::string& prefix) -> std::string {
+      if (!text::starts_with(key, prefix)) return {};
+      const std::string suffix = key.substr(prefix.size());
+      if (!suffix.empty() && suffix.front() != '-') return {};
+      return suffix;
+    };
+    const std::string name_suffix = suffix_for("SnapshotName");
+    if (!name_suffix.empty() || key == "SnapshotName") {
+      if (by_suffix.count(name_suffix) == 0) {
+        by_suffix[name_suffix] = entries.size();
+        entries.push_back(VBoxSnapshotEntry{value, {}, {}});
+      } else {
+        entries[by_suffix[name_suffix]].name = value;
+      }
+      continue;
+    }
+    const std::string uuid_suffix = suffix_for("SnapshotUUID");
+    if (!uuid_suffix.empty() || key == "SnapshotUUID") {
+      const auto it = by_suffix.find(uuid_suffix);
+      if (it != by_suffix.end()) entries[it->second].uuid = value;
+      continue;
+    }
+    const std::string description_suffix = suffix_for("SnapshotDescription");
+    if (!description_suffix.empty() || key == "SnapshotDescription") {
+      const auto it = by_suffix.find(description_suffix);
+      if (it != by_suffix.end()) entries[it->second].description = value;
+    }
+  }
+  return entries;
+}
+
+std::vector<VBoxSnapshotEntry> list_vbox_snapshots(const Tools& tools,
+                                                   const std::string& vm_name) {
+  try {
+    return parse_snapshot_list(run_vbox(
+        tools, {"snapshot", vm_name, "list", "--machinereadable"}, 60000));
+  } catch (const Error& error) {
+    // With no snapshots VBoxManage exits 1 and prints only this notice on
+    // stdout ("This machine does not have any snapshots"). It is not an error.
+    if (error.code() == ErrorCode::BackendError) {
+      const std::string output = text::to_lower(
+          error.extra().value("stdout", std::string()) + " " +
+          error.extra().value("stderr", std::string()));
+      if (output.find("does not have any snapshots") != std::string::npos ||
+          output.find("no snapshots") != std::string::npos) {
+        return {};
+      }
+    }
+    throw;
+  }
+}
+
+const VBoxSnapshotEntry* find_vbox_snapshot(const std::vector<VBoxSnapshotEntry>& entries,
+                                            const std::string& name) {
+  for (const auto& entry : entries) {
+    if (entry.name == name) return &entry;
+  }
+  return nullptr;
+}
+
 std::string disk_size_arg(int gb) {
   return std::to_string(static_cast<long long>(gb) * 1024);
 }
@@ -324,21 +483,33 @@ class VirtualBoxBackend final : public Backend {
   }
 
   Capabilities capabilities() const override {
+    const bool vnc = vnc_extpack_available();
     Capabilities caps;
     caps.create = true;
     caps.configure = true;
-    caps.snapshot = false;
-    caps.remote_connect = false;
+    caps.snapshot = true;
+    caps.remote_connect = vnc;
     caps.sandbox_disks = true;
     caps.screenshot = ScreenshotLevel::Full;
-    caps.input = InputLevel::Keyboard;
+    caps.input = vnc ? InputLevel::Full : InputLevel::Keyboard;
     caps.preset_style = "diff-medium";
-    caps.extra = Json{
-        {"note", "VBoxManage lifecycle and VDI differencing media; screenshots use "
-                 "VBoxManage screenshotpng and keyboard input uses keyboardputstring/"
-                 "keyboardputscancode. Mouse injection and remote consoles need the "
-                 "VNC extension pack or Guest Additions and are not exposed here. "
-                 "--extra ostype=Ubuntu_64 selects the VirtualBox guest type."}};
+    caps.extra = Json{{"note", vnc
+                                   ? "VNC extension pack detected: VBoxManage lifecycle, "
+                                     "snapshots and VDI differencing media; each VM gets "
+                                     "a VRDE VNC console on 127.0.0.1 with null "
+                                     "authentication, so screenshots, full mouse/keyboard "
+                                     "input and remote console info use the shared RFB "
+                                     "client. --extra ostype=Ubuntu_64 selects the "
+                                     "VirtualBox guest type."
+                                   : "No VNC extension pack detected: VBoxManage lifecycle, "
+                                     "snapshots and VDI differencing media; screenshots "
+                                     "use VBoxManage screenshotpng and keyboard input uses "
+                                     "keyboardputstring/keyboardputscancode, with no mouse "
+                                     "injection or remote console. Install a VirtualBox "
+                                     "extension pack providing the VNC VRDE module and "
+                                     "create a new VM to enable loopback VNC. --extra "
+                                     "ostype=Ubuntu_64 selects the VirtualBox guest type."},
+                    {"vnc_extpack", vnc}};
     return caps;
   }
 
@@ -400,13 +571,27 @@ class VirtualBoxBackend final : public Backend {
                          spec.iso});
       }
 
-      const std::string net = spec.net == "none" ? "none" : "nat";
+      const std::string net_mode = spec.net == "none" ? "none" : "nat";
+      const bool vnc = vnc_extpack_available();
+      int vnc_port = 0;
       std::vector<std::string> modify{
           "modifyvm", vbox_name, "--memory", std::to_string(spec.mem_mb), "--cpus",
           std::to_string(spec.cpu), "--vram", "32", "--graphicscontroller", "vmsvga",
-          "--nic1", net, "--nictype1", "82540EM", "--boot1",
+          "--nic1", net_mode, "--nictype1", "82540EM", "--boot1",
           spec.iso.empty() ? "disk" : "dvd", "--boot2",
           spec.iso.empty() ? "none" : "disk"};
+      if (vnc) {
+        // VRDE's VNC module comes from the VNC extension pack. Bind it to
+        // loopback only, with the same unauthenticated model as the QEMU and
+        // VMware backends. Only add these options when the pack is present:
+        // otherwise modifyvm would fail with "No extension pack by the name
+        // 'VNC' was found".
+        vnc_port = net::pick_free_loopback_port(5900, 5999);
+        modify.insert(modify.end(),
+                      {"--vrde", "on", "--vrde-extpack", "VNC", "--vrde-port",
+                       std::to_string(vnc_port), "--vrde-address", "127.0.0.1",
+                       "--vrde-auth-type", "null"});
+      }
       run_vbox(tools, modify);
 
       Json record = Json::object();
@@ -419,7 +604,8 @@ class VirtualBoxBackend final : public Backend {
       record["cpu"] = spec.cpu;
       record["mem_mb"] = spec.mem_mb;
       record["disk_gb"] = spec.disk_gb;
-      record["net"] = net;
+      record["net"] = net_mode;
+      record["vnc_port"] = vnc_port;  // 0 keeps the native screenshotpng/keyboard path.
       record["ostype"] = ostype;
       record["preset_id"] = spec.preset_id;
       record["vm_dir"] = absolute_utf8(dir / vbox_name);
@@ -594,9 +780,12 @@ class VirtualBoxBackend final : public Backend {
     }
     VmRuntimeState runtime;
     runtime.state = next;
+    const int vnc_port = record.value("vnc_port", 0);
     runtime.detail = Json{{"ref", ref},
                           {"vbox_name", name},
-                          {"vm_dir", record.value("vm_dir", std::string())}};
+                          {"vm_dir", record.value("vm_dir", std::string())},
+                          {"vnc_port", vnc_port},
+                          {"vnc_available", vnc_port > 0}};
     return runtime;
   }
 
@@ -665,6 +854,153 @@ class VirtualBoxBackend final : public Backend {
     }
     if (need_modify) run_vbox(tools, modify);
     save_record(env, ref, record);
+  }
+
+  // -- snapshots ----------------------------------------------------------
+  // VBoxManage snapshot <vm> take/list/restore/delete. Taking a snapshot while
+  // running is supported; restoring one is refused by VirtualBox while the VM
+  // is running, so map that to a clear CONFLICT before invoking VBoxManage.
+  SnapshotInfo snapshot_create(const BackendEnv& env, const std::string& ref,
+                               const std::string& name,
+                               const std::string& description) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VirtualBox is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vm_name = record.value("vbox_name", std::string());
+    const std::vector<VBoxSnapshotEntry> existing = list_vbox_snapshots(tools, vm_name);
+    if (find_vbox_snapshot(existing, name) != nullptr) {
+      fail(ErrorCode::AlreadyExists, "Snapshot already exists: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    const std::string state = mapped_state(query_state(tools, vm_name));
+    std::vector<std::string> args{"snapshot", vm_name, "take", name};
+    if (!description.empty()) args.push_back("--description=" + description);
+    run_vbox(tools, args, 180000);
+
+    Json metadata =
+        record.contains("snapshots") && record["snapshots"].is_object()
+            ? record["snapshots"]
+            : Json::object();
+    const std::string created_at = text::now_iso8601();
+    metadata[name] = Json{{"description", description},
+                          {"created_at", created_at},
+                          {"state", state}};
+    record["snapshots"] = metadata;
+    save_record(env, ref, record);
+
+    SnapshotInfo info;
+    info.name = name;
+    info.description = description;
+    info.created_at = created_at;
+    info.state = state;
+    return info;
+  }
+
+  std::vector<SnapshotInfo> snapshot_list(const BackendEnv& env,
+                                          const std::string& ref) override {
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VirtualBox is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    const Json record = load_record(env, ref);
+    const std::vector<VBoxSnapshotEntry> entries =
+        list_vbox_snapshots(tools, record.value("vbox_name", std::string()));
+    const Json metadata =
+        record.contains("snapshots") && record["snapshots"].is_object()
+            ? record["snapshots"]
+            : Json::object();
+    std::vector<SnapshotInfo> out;
+    for (const auto& entry : entries) {
+      SnapshotInfo info;
+      info.name = entry.name;
+      info.description = entry.description;
+      if (metadata.contains(entry.name) && metadata[entry.name].is_object()) {
+        const Json& meta = metadata[entry.name];
+        const std::string meta_description = meta.value("description", std::string());
+        if (!meta_description.empty() || info.description.empty()) {
+          info.description = meta_description;
+        }
+        info.created_at = meta.value("created_at", std::string());
+        info.state = meta.value("state", std::string());
+      }
+      if (!entry.uuid.empty()) info.extra["uuid"] = entry.uuid;
+      out.push_back(std::move(info));
+    }
+    return out;
+  }
+
+  SnapshotInfo snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VirtualBox is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vm_name = record.value("vbox_name", std::string());
+    const std::vector<VBoxSnapshotEntry> entries = list_vbox_snapshots(tools, vm_name);
+    const VBoxSnapshotEntry* entry = find_vbox_snapshot(entries, name);
+    if (entry == nullptr) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    const std::string current = mapped_state(query_state(tools, vm_name));
+    if (current == "running" || current == "paused") {
+      fail(ErrorCode::Conflict,
+           "Stop the VirtualBox VM before restoring a snapshot",
+           {{"ref", ref}, {"state", current}, {"hint", "vmbridge vm stop " + ref}});
+    }
+    run_vbox(tools, {"snapshot", vm_name, "restore", name}, 300000);
+    (void)state(env, ref);
+
+    SnapshotInfo info;
+    info.name = name;
+    info.description = entry->description;
+    if (record.contains("snapshots") && record["snapshots"].is_object() &&
+        record["snapshots"].contains(name) && record["snapshots"][name].is_object()) {
+      const Json& meta = record["snapshots"][name];
+      const std::string meta_description = meta.value("description", std::string());
+      if (!meta_description.empty() || info.description.empty()) {
+        info.description = meta_description;
+      }
+      info.created_at = meta.value("created_at", std::string());
+      info.state = meta.value("state", std::string());
+    }
+    if (!entry->uuid.empty()) info.extra["uuid"] = entry->uuid;
+    return info;
+  }
+
+  void snapshot_delete(const BackendEnv& env, const std::string& ref,
+                       const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VirtualBox is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vm_name = record.value("vbox_name", std::string());
+    const std::vector<VBoxSnapshotEntry> entries = list_vbox_snapshots(tools, vm_name);
+    if (find_vbox_snapshot(entries, name) == nullptr) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    run_vbox(tools, {"snapshot", vm_name, "delete", name}, 300000);
+    if (record.contains("snapshots") && record["snapshots"].is_object() &&
+        record["snapshots"].contains(name)) {
+      record["snapshots"].erase(name);
+      save_record(env, ref, record);
+    }
   }
 
   std::string create_child_disk(const BackendEnv& env,
@@ -745,6 +1081,12 @@ class VirtualBoxBackend final : public Backend {
     if (mapped_state(query_state(tools, name)) != "running") {
       fail(ErrorCode::Conflict, "The VirtualBox VM is not running", {{"ref", ref}});
     }
+    const int vnc_port = record.value("vnc_port", 0);
+    if (vnc_port > 0) {
+      // The VRDE listener can trail the VM's "running" state slightly, so retry
+      // the RFB connection for a few seconds before reporting a capture error.
+      return vnc::capture(vnc_port, 20, 5000);
+    }
     const auto path = record_dir(env, ref) / ("screenshot-" + text::new_id(8) + ".png");
     bool captured = false;
     std::string last_stderr;
@@ -795,6 +1137,11 @@ class VirtualBoxBackend final : public Backend {
     const std::string name = record.value("vbox_name", std::string());
     if (mapped_state(query_state(tools, name)) != "running") {
       fail(ErrorCode::Conflict, "The VirtualBox VM is not running", {{"ref", ref}});
+    }
+    const int vnc_port = record.value("vnc_port", 0);
+    if (vnc_port > 0) {
+      vnc::send_input(vnc_port, event, 5, 5000);
+      return;
     }
     switch (event.kind) {
       case InputEvent::Kind::Text:
@@ -859,12 +1206,53 @@ class VirtualBoxBackend final : public Backend {
     }
   }
 
-  Json connect_info(const BackendEnv&, const std::string&) override {
-    fail(ErrorCode::BackendUnsupported,
-         "VirtualBox has no remote console in this build (the bundled VRDE VNC "
-         "extension pack is not installed)",
-         {{"backend", id()}, {"hint", "use screen capture and keyboard input"}});
+  Json connect_info(const BackendEnv& env, const std::string& ref) override {
+    const Json record = load_record(env, ref);
+    const int vnc_port = record.value("vnc_port", 0);
+    if (vnc_port <= 0) {
+      fail(ErrorCode::BackendUnsupported,
+           "This VirtualBox VM has no remote console: it was created without the VNC "
+           "extension pack, so VRDE VNC is not configured. Install the VNC extension "
+           "pack and create a new VM to enable a loopback VNC console.",
+           {{"backend", id()},
+            {"hint", "use screen capture and keyboard input; existing VMs keep their "
+                     "native VBoxManage configuration"}});
+    }
+    Tools tools;
+    bool running = false;
+    if (find_tools(&tools, nullptr)) {
+      const std::string current =
+          mapped_state(query_state(tools, record.value("vbox_name", std::string())));
+      running = current == "running" || current == "paused";
+    }
+    return vnc::connect_info(
+        vnc_port, running,
+        "VirtualBox VRDE VNC is bound to loopback with no password (null "
+        "authentication); use a local VNC viewer.");
   }
+
+ private:
+  // Run VBoxManage list extpacks at most once per backend instance (the
+  // registry keeps one instance for the lifetime of the process) and reuse the
+  // answer, so repeated capabilities()/describe() calls stay cheap. Any probe
+  // failure degrades honestly to the native screenshotpng/keyboard-only path.
+  bool vnc_extpack_available() const {
+    if (!vnc_probed_) {
+      vnc_probed_ = true;
+      Tools tools;
+      if (find_tools(&tools, nullptr)) {
+        try {
+          vnc_extpack_ = vbox::has_vnc_extpack(run_vbox(tools, {"list", "extpacks"}, 5000));
+        } catch (const Error&) {
+          vnc_extpack_ = false;
+        }
+      }
+    }
+    return vnc_extpack_;
+  }
+
+  mutable bool vnc_probed_ = false;
+  mutable bool vnc_extpack_ = false;
 };
 
 }  // namespace

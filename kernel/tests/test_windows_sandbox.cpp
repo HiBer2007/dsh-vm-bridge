@@ -290,4 +290,11 @@ TEST_CASE("windows sandbox: unsupported operations report BACKEND_UNSUPPORTED") 
   } catch (const Error& error) {
     CHECK(error.code() == ErrorCode::BackendUnsupported);
   }
+  try {
+    fixture.backend->snapshot_list(fixture.env, "x");
+    FAIL("expected NOT_IMPLEMENTED");
+  } catch (const Error& error) {
+    CHECK(error.code() == ErrorCode::NotImplemented);
+    CHECK(error.extra()["capability"] == "snapshot");
+  }
 }

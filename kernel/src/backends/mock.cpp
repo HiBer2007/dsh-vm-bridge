@@ -126,6 +126,95 @@ class MockBackend final : public Backend {
     write(env, ref, document);
   }
 
+  // -- snapshots ----------------------------------------------------------
+  // Snapshots live in the VM's JSON record under "snapshots". Each entry keeps
+  // the VM state at capture time, so restore is an observable rollback and
+  // survives backend/process restarts. The mock has no disk image; the kernel
+  // store stays the owner of VM configuration metadata.
+  SnapshotInfo snapshot_create(const BackendEnv& env, const std::string& ref,
+                               const std::string& name,
+                               const std::string& description) override {
+    require_valid_snapshot_name(name);
+    Json document = load(env, ref);
+    Json snapshots = snapshot_array(document, ref);
+    for (const auto& snapshot : snapshots) {
+      if (snapshot.is_object() && snapshot.value("name", std::string()) == name) {
+        fail(ErrorCode::AlreadyExists, "Snapshot already exists: " + name,
+             {{"name", name}, {"ref", ref}});
+      }
+    }
+
+    Json entry = Json::object();
+    entry["name"] = name;
+    entry["description"] = description;
+    entry["created_at"] = text::now_iso8601();
+    entry["state"] = document.value("state", std::string("off"));
+    snapshots.push_back(entry);
+    document["snapshots"] = snapshots;
+    document["updated_at"] = text::now_iso8601();
+    write(env, ref, document);
+
+    SnapshotInfo info;
+    info.name = name;
+    info.description = description;
+    info.created_at = entry["created_at"].get<std::string>();
+    info.state = entry["state"].get<std::string>();
+    return info;
+  }
+
+  std::vector<SnapshotInfo> snapshot_list(const BackendEnv& env,
+                                          const std::string& ref) override {
+    const Json document = load(env, ref);
+    const Json snapshots = snapshot_array(document, ref);
+    std::vector<SnapshotInfo> out;
+    for (const auto& snapshot : snapshots) {
+      if (!snapshot.is_object()) {
+        fail(ErrorCode::BackendError, "Mock VM snapshot table is corrupt: " + ref,
+             {{"ref", ref}});
+      }
+      SnapshotInfo info;
+      info.name = snapshot.value("name", std::string());
+      info.description = snapshot.value("description", std::string());
+      info.created_at = snapshot.value("created_at", std::string());
+      info.state = snapshot.value("state", std::string());
+      out.push_back(std::move(info));
+    }
+    return out;
+  }
+
+  SnapshotInfo snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Json document = load(env, ref);
+    Json snapshots = snapshot_array(document, ref);
+    const std::size_t index = snapshot_index(snapshots, name, ref);
+    const Json& snapshot = snapshots[index];
+    if (snapshot.contains("state") && snapshot["state"].is_string()) {
+      document["state"] = snapshot["state"];
+    }
+    document["updated_at"] = text::now_iso8601();
+    write(env, ref, document);
+
+    SnapshotInfo info;
+    info.name = snapshot.value("name", std::string());
+    info.description = snapshot.value("description", std::string());
+    info.created_at = snapshot.value("created_at", std::string());
+    info.state = snapshot.value("state", std::string());
+    return info;
+  }
+
+  void snapshot_delete(const BackendEnv& env, const std::string& ref,
+                       const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Json document = load(env, ref);
+    Json snapshots = snapshot_array(document, ref);
+    const std::size_t index = snapshot_index(snapshots, name, ref);
+    snapshots.erase(snapshots.begin() + static_cast<std::ptrdiff_t>(index));
+    document["snapshots"] = snapshots;
+    document["updated_at"] = text::now_iso8601();
+    write(env, ref, document);
+  }
+
   // -- preset disks ------------------------------------------------------
   // The mock backend models a disk as a JSON descriptor so the preset and
   // seeding pipeline can be exercised without a hypervisor.
@@ -236,6 +325,29 @@ class MockBackend final : public Backend {
   }
 
  private:
+  static Json snapshot_array(const Json& document, const std::string& ref) {
+    if (!document.contains("snapshots") || document["snapshots"].is_null()) {
+      return Json::array();
+    }
+    if (!document["snapshots"].is_array()) {
+      fail(ErrorCode::BackendError, "Mock VM snapshot table is corrupt: " + ref,
+           {{"ref", ref}});
+    }
+    return document["snapshots"];
+  }
+
+  static std::size_t snapshot_index(const Json& snapshots, const std::string& name,
+                                    const std::string& ref) {
+    for (std::size_t index = 0; index < snapshots.size(); ++index) {
+      if (snapshots[index].is_object() &&
+          snapshots[index].value("name", std::string()) == name) {
+        return index;
+      }
+    }
+    fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+         {{"name", name}, {"ref", ref}});
+  }
+
   static std::filesystem::path record_path(const BackendEnv& env, const std::string& ref) {
     return env.paths->mock_dir / (ref + ".json");
   }

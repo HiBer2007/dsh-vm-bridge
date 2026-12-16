@@ -13,9 +13,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -24,13 +25,14 @@ const KERNEL =
 
 const { apply, __internals } = await import('../index.js')
 
-function fakeCtx() {
+function fakeCtx(options = {}) {
   const state = {
     tools: [],
     commands: [],
     projections: [],
     effects: [],
     routes: [],
+    upgrades: [],
     injected: [],
   }
   const ctx = {
@@ -70,12 +72,21 @@ function fakeCtx() {
             state.routes.push(route)
             return () => {}
           },
+          registerUpgrade(route) {
+            state.upgrades.push(route)
+            return () => {}
+          },
         },
       }
       callback(scope)
     },
     get(name) {
-      if (name === 'connection') return { requestRejection: () => 401 }
+      if (name === 'connection') {
+        return {
+          requestRejection: () =>
+            Object.prototype.hasOwnProperty.call(options, 'rejection') ? options.rejection : 401,
+        }
+      }
       if (name === 'shell') return undefined
       return undefined
     },
@@ -89,10 +100,64 @@ function fakeCtx() {
   return { ctx, state }
 }
 
-function applyPlugin(overrides = {}) {
-  const { ctx, state } = fakeCtx()
+function applyPlugin(overrides = {}, ctxOptions = {}) {
+  const { ctx, state } = fakeCtx(ctxOptions)
   apply(ctx, { kernelPath: KERNEL, janitorIntervalMs: 0, ...overrides })
   return state
+}
+
+function fakeRequest({ method = 'POST', url = '/vm-bridge/backend/setup', body = '' } = {}) {
+  const text =
+    typeof body === 'string' || Buffer.isBuffer(body)
+      ? body
+      : JSON.stringify(body)
+  const bytes = Buffer.isBuffer(text) ? text : Buffer.from(text, 'utf8')
+  const request = Readable.from(bytes.length === 0 ? [] : [bytes])
+  request.method = method
+  request.url = url
+  request.headers = { 'content-type': 'application/json' }
+  return request
+}
+
+function fakeResponse() {
+  const headers = {}
+  const chunks = []
+  let finished = false
+  return {
+    statusCode: 200,
+    headers,
+    get finished() {
+      return finished
+    },
+    setHeader(name, value) {
+      headers[String(name).toLowerCase()] = value
+    },
+    end(chunk) {
+      if (chunk !== undefined) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+      }
+      finished = true
+    },
+    text() {
+      return Buffer.concat(chunks).toString('utf8')
+    },
+    json() {
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    },
+  }
+}
+
+async function invokeRoute(state, routePath, options = {}) {
+  const route = state.routes.find(entry => entry.path === routePath)
+  assert.ok(route, `route ${routePath} must be registered`)
+  const request = fakeRequest({ url: routePath, ...options })
+  const response = fakeResponse()
+  await route.handler(request, response)
+  return response
+}
+
+function authorizedPlugin(overrides = {}) {
+  return applyPlugin(overrides, { rejection: undefined })
 }
 
 test('registers exactly the kernel tool set with mandatory purposes', () => {
@@ -303,7 +368,191 @@ test('commands and routes are registered', () => {
   const paths = state.routes.map(route => route.path)
   assert.deepEqual(paths.sort(), [
     '/vm-bridge/action',
+    '/vm-bridge/backend/setup',
     '/vm-bridge/screenshot',
     '/vm-bridge/state',
   ])
+  assert.deepEqual(state.upgrades.map(route => route.path), ['/vm-bridge/screenshot/stream'])
+})
+
+test('backend setup input is validated, translated to kernel flags and scrubbed', () => {
+  const parsed = __internals.parseSetupPayload({
+    backend: ' pve ',
+    endpoint: ' https://pve.example.test:8006 ',
+    token: ' user@pam!test=secret-value ',
+    node: ' pve-node-1 ',
+    storage: ' local-lvm ',
+    bridge: ' vmbr0 ',
+    insecure: false,
+  })
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.backend, 'pve')
+  assert.deepEqual(parsed.fields, {
+    endpoint: 'https://pve.example.test:8006',
+    token: 'user@pam!test=secret-value',
+    node: 'pve-node-1',
+    storage: 'local-lvm',
+    bridge: 'vmbr0',
+    insecure: false,
+  })
+  assert.deepEqual(__internals.buildSetupTokens(parsed.backend, parsed.fields), [
+    'setup',
+    '--backend',
+    'pve',
+    '--endpoint',
+    'https://pve.example.test:8006',
+    '--token',
+    'user@pam!test=secret-value',
+    '--node',
+    'pve-node-1',
+    '--storage',
+    'local-lvm',
+    '--bridge',
+    'vmbr0',
+    '--insecure=0',
+  ])
+  assert.equal(
+    __internals.buildSetupTokens('pve', { ...parsed.fields, insecure: true }).at(-1),
+    '--insecure=1',
+  )
+  assert.deepEqual(__internals.buildSetupTokens('hyperv', {}), ['setup', '--backend', 'hyperv'])
+
+  for (const bad of [
+    null,
+    [],
+    { backend: '' },
+    { backend: '--token' },
+    { backend: 'mock', token: 42 },
+    { backend: 'mock', insecure: 'true' },
+  ]) {
+    const rejected = __internals.parseSetupPayload(bad)
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.error.code, 'INVALID_ARGUMENT')
+  }
+
+  const secret = 'user@pam!test=do-not-leak'
+  const scrubbed = __internals.scrubSetupValue({
+    code: 'KERNEL_ERROR',
+    command: `vmbridge setup --backend pve --token ${secret}`,
+    message: `failed with ${secret}`,
+    nested: { detail: [`prefix ${secret} suffix`], value: secret },
+  }, [secret])
+  assert.equal('command' in scrubbed, false)
+  assert.equal('command' in scrubbed.nested, false)
+  assert.ok(!JSON.stringify(scrubbed).includes(secret))
+  assert.equal(scrubbed.message, 'failed with [redacted]')
+})
+
+test('backend setup route requires an authenticated POST and validates input', async () => {
+  const unauthorized = applyPlugin()
+  const rejected = await invokeRoute(unauthorized, '/vm-bridge/backend/setup', {
+    body: { backend: 'mock' },
+  })
+  assert.equal(rejected.statusCode, 401)
+  assert.match(rejected.text(), /authenticated browser session required/)
+
+  const state = authorizedPlugin()
+  const wrongMethod = await invokeRoute(state, '/vm-bridge/backend/setup', { method: 'GET' })
+  assert.equal(wrongMethod.statusCode, 405)
+  assert.equal(wrongMethod.json().error.code, 'METHOD_NOT_ALLOWED')
+
+  for (const [body, expected] of [
+    ['{not json', /valid JSON/],
+    [{}, /backend is required/],
+    [{ backend: '--token' }, /unsupported characters/],
+    [{ backend: 'mock', token: 123 }, /token must be a string/],
+    [{ backend: 'mock', insecure: 'yes' }, /insecure must be a boolean/],
+  ]) {
+    const response = await invokeRoute(state, '/vm-bridge/backend/setup', { body })
+    assert.equal(response.statusCode, 400)
+    const envelope = response.json()
+    assert.equal(envelope.ok, false)
+    assert.equal(envelope.error.code, 'INVALID_ARGUMENT')
+    assert.match(envelope.error.message, expected)
+  }
+
+  const tooLarge = await invokeRoute(state, '/vm-bridge/backend/setup', {
+    body: Buffer.alloc(70 * 1024, 0x20),
+  })
+  assert.equal(tooLarge.statusCode, 413)
+  assert.equal(tooLarge.json().error.code, 'PAYLOAD_TOO_LARGE')
+})
+
+test('backend setup route persists PVE settings and never returns the token', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'vmbridge-setup-'))
+  try {
+    const state = authorizedPlugin({ configDir: home })
+    const secret = 'user@pam!plugin-test=secret-token-4d3c2b1a'
+    const response = await invokeRoute(state, '/vm-bridge/backend/setup', {
+      body: {
+        backend: 'pve',
+        endpoint: 'https://pve.example.test:8006',
+        token: secret,
+        node: 'pve-node-1',
+        storage: 'local-zfs',
+        bridge: 'vmbr1',
+        insecure: true,
+      },
+    })
+    assert.equal(response.statusCode, 200)
+    assert.ok(!response.text().includes(secret))
+    const envelope = response.json()
+    assert.equal(envelope.ok, true)
+    assert.equal(envelope.data.active_backend, 'pve')
+    assert.equal(envelope.data.backend.id, 'pve')
+    assert.equal(envelope.data.backend.available, true)
+    assert.ok(Array.isArray(envelope.data.warnings))
+
+    const stateResponse = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      body: '',
+    })
+    assert.equal(stateResponse.statusCode, 200)
+    assert.ok(!stateResponse.text().includes(secret))
+    const stateEnvelope = stateResponse.json()
+    assert.equal(stateEnvelope.ok, true)
+    assert.equal(stateEnvelope.data.backend.id, 'pve')
+
+    // An empty token on a later save keeps the stored credential.
+    const followUp = await invokeRoute(state, '/vm-bridge/backend/setup', {
+      body: { backend: 'pve', insecure: false },
+    })
+    assert.equal(followUp.json().ok, true)
+    assert.equal(followUp.json().data.backend.available, true)
+    assert.ok(!followUp.text().includes(secret))
+
+    // Kernel failures keep the kernel's code/message and never echo the token.
+    const badSecret = 'user@pam!bad=must-not-leak-998877'
+    const failure = await invokeRoute(state, '/vm-bridge/backend/setup', {
+      body: { backend: 'not-a-backend', token: badSecret },
+    })
+    assert.equal(failure.statusCode, 200)
+    assert.ok(!failure.text().includes(badSecret))
+    const failureEnvelope = failure.json()
+    assert.equal(failureEnvelope.ok, false)
+    assert.equal(failureEnvelope.error.code, 'INVALID_ARGUMENT')
+    assert.match(failureEnvelope.error.message, /Unknown backend/)
+    assert.equal('command' in failureEnvelope.error, false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('locale resource files keep aligned keys and document the setup hint', () => {
+  const load = name => JSON.parse(readFileSync(new URL(`../locale/${name}`, import.meta.url), 'utf8'))
+  const zhLocale = load('zh-CN.json')
+  const enLocale = load('en.json')
+  const paths = (value, prefix = '') => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return [prefix]
+    return Object.entries(value).flatMap(([key, item]) =>
+      paths(item, prefix === '' ? key : `${prefix}.${key}`))
+  }
+  assert.deepEqual(paths(zhLocale).sort(), paths(enLocale).sort())
+  for (const locale of [zhLocale, enLocale]) {
+    assert.match(locale.note.backend_hint, /vmbridge setup --backend/)
+    for (const key of ['title', 'select', 'fields', 'save', 'saved', 'failed', 'token_hint']) {
+      assert.equal(typeof locale.setup[key], 'string')
+      assert.ok(locale.setup[key].length > 0)
+    }
+  }
 })

@@ -43,6 +43,91 @@ Json capabilities_to_json(const Capabilities& capabilities) {  Json out = Json::
   return out;
 }
 
+Json snapshot_to_json(const SnapshotInfo& snapshot) {
+  Json out = Json::object();
+  out["name"] = snapshot.name;
+  out["description"] = snapshot.description;
+  out["created_at"] = snapshot.created_at.empty() ? Json(nullptr) : Json(snapshot.created_at);
+  out["state"] = snapshot.state.empty() ? Json(nullptr) : Json(snapshot.state);
+  if (snapshot.extra.is_object()) {
+    for (const auto& [key, value] : snapshot.extra.items()) {
+      if (!out.contains(key)) out[key] = value;
+    }
+  }
+  return out;
+}
+
+bool valid_snapshot_name(const std::string& name) noexcept {
+  if (name.size() < 2 || name.size() > 40) return false;
+  const auto is_letter = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  const auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+  const unsigned char first = static_cast<unsigned char>(name.front());
+  if (!is_letter(first)) return false;
+  for (std::size_t index = 1; index < name.size(); ++index) {
+    const unsigned char c = static_cast<unsigned char>(name[index]);
+    if (!is_letter(c) && !is_digit(c) && c != '_' && c != '-') return false;
+  }
+  return true;
+}
+
+void require_valid_snapshot_name(const std::string& name) {
+  if (valid_snapshot_name(name)) return;
+  fail(ErrorCode::InvalidArgument,
+       "Snapshot names must be 2-40 characters, start with an ASCII letter and "
+       "contain only ASCII letters, digits, '_' or '-'",
+       {{"option", "name"},
+        {"value", name},
+        {"rule", "^[A-Za-z][A-Za-z0-9_-]{1,39}$"}});
+}
+
+namespace {
+
+[[noreturn]] void snapshot_unimplemented(const Backend& backend, const char* what) {
+  fail(ErrorCode::NotImplemented,
+       "Backend '" + backend.id() + "' does not implement snapshot " + what,
+       {{"backend", backend.id()},
+        {"capability", "snapshot"},
+        {"operation", what},
+        {"code", "BACKEND_UNSUPPORTED"}});
+}
+
+}  // namespace
+
+SnapshotInfo Backend::snapshot_create(const BackendEnv& env, const std::string& ref,
+                                      const std::string& name,
+                                      const std::string& description) {
+  (void)env;
+  (void)ref;
+  (void)name;
+  (void)description;
+  snapshot_unimplemented(*this, "create");
+}
+
+std::vector<SnapshotInfo> Backend::snapshot_list(const BackendEnv& env,
+                                                 const std::string& ref) {
+  (void)env;
+  (void)ref;
+  snapshot_unimplemented(*this, "list");
+}
+
+SnapshotInfo Backend::snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                       const std::string& name) {
+  (void)env;
+  (void)ref;
+  (void)name;
+  snapshot_unimplemented(*this, "restore");
+}
+
+void Backend::snapshot_delete(const BackendEnv& env, const std::string& ref,
+                              const std::string& name) {
+  (void)env;
+  (void)ref;
+  (void)name;
+  snapshot_unimplemented(*this, "delete");
+}
+
 void Backend::export_disk(const BackendEnv& env, const std::string& ref,
                           const std::string& target_path_utf8) {
   (void)env;

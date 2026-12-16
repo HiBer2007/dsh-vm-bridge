@@ -314,6 +314,29 @@ void wait_for_presence(const Tools& tools, const std::string& vmx_path, bool pre
        {{"vmx", vmx_path}});
 }
 
+std::vector<std::string> list_snapshot_names(const Tools& tools,
+                                             const std::string& vmx_path) {
+  const std::string output = vmrun(tools, {"listSnapshots", vmx_path}, 60000);
+  std::vector<std::string> names;
+  std::istringstream lines(output);
+  std::string line;
+  bool first = true;
+  while (std::getline(lines, line)) {
+    line = text::trim(line);
+    if (line.empty()) continue;
+    if (first) {
+      first = false;
+      if (text::starts_with(text::to_lower(line), "total snapshots")) continue;
+    }
+    names.push_back(line);
+  }
+  return names;
+}
+
+bool has_snapshot_name(const std::vector<std::string>& names, const std::string& name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
+
 class VmwareBackend final : public Backend {
  public:
   std::string id() const override { return "vmware"; }
@@ -336,16 +359,17 @@ class VmwareBackend final : public Backend {
     Capabilities caps;
     caps.create = true;
     caps.configure = true;
-    caps.snapshot = false;
+    caps.snapshot = true;
     caps.remote_connect = true;
     caps.sandbox_disks = true;
     caps.screenshot = ScreenshotLevel::Full;
     caps.input = InputLevel::Full;
     caps.preset_style = "copied-disk";
     caps.extra = Json{
-        {"note", "vmrun power control, built-in loopback VNC for screen/input, and "
-                 "vmware-vdiskmanager for disks and independent preset copies; "
-                 "--extra guest_os=windows11-64 and --extra vhv select guest options"}};
+        {"note", "vmrun power control and snapshots, built-in loopback VNC for "
+                 "screen/input, and vmware-vdiskmanager for disks and independent preset "
+                 "copies; --extra guest_os=windows11-64 and --extra vhv select guest "
+                 "options"}};
     return caps;
   }
 
@@ -603,6 +627,140 @@ class VmwareBackend final : public Backend {
     }
     write_vmx(env, ref, record);
     save_record(env, ref, record);
+  }
+
+  // -- snapshots ----------------------------------------------------------
+  // vmrun snapshot/listSnapshots/revertToSnapshot/deleteSnapshot. vmrun has no
+  // description argument, so descriptions and creation state are kept in the
+  // VM's local record and merged into the listing.
+  SnapshotInfo snapshot_create(const BackendEnv& env, const std::string& ref,
+                               const std::string& name,
+                               const std::string& description) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VMware Workstation is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vmx = record.value("vmx_path", std::string());
+    const std::vector<std::string> existing = list_snapshot_names(tools, vmx);
+    if (has_snapshot_name(existing, name)) {
+      fail(ErrorCode::AlreadyExists, "Snapshot already exists: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    const VmRuntimeState runtime = state(env, ref);
+    record = load_record(env, ref);
+    vmrun(tools, {"snapshot", vmx, name}, 180000);
+
+    Json metadata =
+        record.contains("snapshots") && record["snapshots"].is_object()
+            ? record["snapshots"]
+            : Json::object();
+    const std::string created_at = text::now_iso8601();
+    metadata[name] = Json{{"description", description},
+                          {"created_at", created_at},
+                          {"state", runtime.state}};
+    record["snapshots"] = metadata;
+    save_record(env, ref, record);
+
+    SnapshotInfo info;
+    info.name = name;
+    info.description = description;
+    info.created_at = created_at;
+    info.state = runtime.state;
+    return info;
+  }
+
+  std::vector<SnapshotInfo> snapshot_list(const BackendEnv& env,
+                                          const std::string& ref) override {
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VMware Workstation is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    const Json record = load_record(env, ref);
+    const std::vector<std::string> names =
+        list_snapshot_names(tools, record.value("vmx_path", std::string()));
+    const Json metadata =
+        record.contains("snapshots") && record["snapshots"].is_object()
+            ? record["snapshots"]
+            : Json::object();
+    std::vector<SnapshotInfo> out;
+    for (const auto& name : names) {
+      SnapshotInfo info;
+      info.name = name;
+      if (metadata.contains(name) && metadata[name].is_object()) {
+        const Json& meta = metadata[name];
+        info.description = meta.value("description", std::string());
+        info.created_at = meta.value("created_at", std::string());
+        info.state = meta.value("state", std::string());
+      }
+      out.push_back(std::move(info));
+    }
+    return out;
+  }
+
+  SnapshotInfo snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VMware Workstation is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vmx = record.value("vmx_path", std::string());
+    const std::vector<std::string> names = list_snapshot_names(tools, vmx);
+    if (!has_snapshot_name(names, name)) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    SnapshotInfo info;
+    info.name = name;
+    if (record.contains("snapshots") && record["snapshots"].is_object() &&
+        record["snapshots"].contains(name) && record["snapshots"][name].is_object()) {
+      const Json& meta = record["snapshots"][name];
+      info.description = meta.value("description", std::string());
+      info.created_at = meta.value("created_at", std::string());
+      info.state = meta.value("state", std::string());
+    }
+    vmrun(tools, {"revertToSnapshot", vmx, name}, 300000);
+
+    // Reverting a running VM's snapshot can leave it powered off (or paused,
+    // depending on how the snapshot was taken). Re-estimate the live state
+    // instead of trusting the pre-revert record.
+    record["state"] = info.state == "paused" ? "paused" : "running";
+    save_record(env, ref, record);
+    (void)state(env, ref);
+    return info;
+  }
+
+  void snapshot_delete(const BackendEnv& env, const std::string& ref,
+                       const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Tools tools;
+    std::string reason;
+    if (!find_tools(&tools, &reason)) {
+      fail(ErrorCode::BackendUnavailable, "VMware Workstation is not available: " + reason,
+           {{"backend", id()}, {"reason", reason}});
+    }
+    Json record = load_record(env, ref);
+    const std::string vmx = record.value("vmx_path", std::string());
+    const std::vector<std::string> names = list_snapshot_names(tools, vmx);
+    if (!has_snapshot_name(names, name)) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}});
+    }
+    vmrun(tools, {"deleteSnapshot", vmx, name}, 180000);
+    if (record.contains("snapshots") && record["snapshots"].is_object() &&
+        record["snapshots"].contains(name)) {
+      record["snapshots"].erase(name);
+      save_record(env, ref, record);
+    }
   }
 
   std::string create_child_disk(const BackendEnv& env,

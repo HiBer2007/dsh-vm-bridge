@@ -73,6 +73,7 @@ set(VMB_SOURCES
   src/backends/pve.cpp
   src/backends/vnc.cpp
   src/backends/probes.cpp
+  src/agent/client.cpp
   src/mcp/tools.cpp
   src/mcp/server.cpp
   src/cli/dispatch.cpp
@@ -183,4 +184,47 @@ if(NODE_EXECUTABLE)
               -Exe $<TARGET_FILE:vmbridge>
               -ServerScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/pve_fake_server.mjs)
   endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# M8 guest agent (vmbr-agent)
+#
+# Standalone Windows executable that runs inside a guest VM and exposes the
+# HTTP JSON API (screenshot, input, exec, upload/download). It intentionally
+# does not link vmb_core: only util/png.cpp (+ util/error.cpp for its failure
+# path) is reused so the agent stays a small, self-contained binary.
+# ---------------------------------------------------------------------------
+if(WIN32)
+  add_executable(vmbr-agent
+    src/agent/main.cpp
+    src/agent/common.cpp
+    src/agent/http.cpp
+    src/agent/capture.cpp
+    src/agent/input.cpp
+    src/agent/exec.cpp
+    src/agent/files.cpp
+    src/util/png.cpp
+    src/util/error.cpp)
+  target_include_directories(vmbr-agent PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/include)
+  target_link_libraries(vmbr-agent PRIVATE
+    ws2_32 user32 gdi32 ole32 oleaut32 uuid windowscodecs advapi32)
+  # Self-contained guest binary: statically link the MSVC runtime so preset
+  # images do not need the VC++ redistributable installed.
+  if(MSVC)
+    set_target_properties(vmbr-agent PROPERTIES
+      MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+
+  add_test(NAME agent_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_smoke.ps1
+            -Exe $<TARGET_FILE:vmbr-agent>)
+
+  add_test(NAME agent_host_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_host_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>
+            -AgentExe $<TARGET_FILE:vmbr-agent>)
 endif()

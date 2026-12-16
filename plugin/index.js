@@ -15,8 +15,10 @@
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { startScreenshotStream } from './screenshot-stream.js'
 
 export const inject = ['tools', 'commands', 'sessionProjections', 'timer']
 
@@ -88,6 +90,7 @@ function parseEnvelope(text) {
  */
 function spawnKernel(kernelPath, tokens, options) {
   const args = [...tokens, '--json']
+  const includeCommand = options.redactCommand !== true
   if (options.session !== undefined && options.session !== '') {
     args.push('--session', options.session)
   }
@@ -136,7 +139,7 @@ function spawnKernel(kernelPath, tokens, options) {
         error: {
           code: 'KERNEL_TIMEOUT',
           message: `vmbridge did not finish within ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS} ms`,
-          command: tokens.join(' '),
+          ...(includeCommand ? { command: tokens.join(' ') } : {}),
         },
       })
     }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
@@ -157,12 +160,111 @@ function spawnKernel(kernelPath, tokens, options) {
         error: {
           code: 'KERNEL_ERROR',
           message: stderr.trim() || `vmbridge exited with code ${code} and printed no envelope`,
-          command: tokens.join(' '),
+          ...(includeCommand ? { command: tokens.join(' ') } : {}),
           exit_code: code,
         },
       })
     })
   })
+}
+
+// ---------------------------------------------------------------------------
+// Backend setup request handling (management UI -> kernel `setup`)
+// ---------------------------------------------------------------------------
+
+const SETUP_STRING_FIELDS = ['endpoint', 'token', 'node', 'storage', 'bridge']
+const SETUP_BODY_LIMIT = 64 * 1024
+
+function invalidSetup(message) {
+  return { ok: false, error: { code: 'INVALID_ARGUMENT', message } }
+}
+
+/**
+ * Validate the small JSON shape accepted by POST /vm-bridge/backend/setup.
+ * Backend ids are still checked against the kernel's registry by the kernel
+ * itself; this only rejects shapes that cannot become a safe argv.
+ */
+function parseSetupPayload(payload) {
+  if (!isRecord(payload)) return invalidSetup('setup body must be a JSON object')
+  if (typeof payload.backend !== 'string' || payload.backend.trim() === '') {
+    return invalidSetup('backend is required')
+  }
+  const backend = payload.backend.trim()
+  if (backend.length > 64 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(backend)) {
+    return invalidSetup('backend contains unsupported characters')
+  }
+
+  const fields = {}
+  for (const key of SETUP_STRING_FIELDS) {
+    const value = payload[key]
+    if (value === undefined || value === null || value === '') continue
+    if (typeof value !== 'string') return invalidSetup(`${key} must be a string`)
+    if (value.length > 4096 || value.includes('\0')) {
+      return invalidSetup(`${key} is invalid or too long`)
+    }
+    const trimmed = value.trim()
+    if (trimmed !== '') fields[key] = trimmed
+  }
+
+  if (payload.insecure !== undefined && payload.insecure !== null) {
+    if (typeof payload.insecure !== 'boolean') {
+      return invalidSetup('insecure must be a boolean')
+    }
+    fields.insecure = payload.insecure
+  }
+  return { ok: true, backend, fields }
+}
+
+function buildSetupTokens(backend, fields) {
+  const tokens = ['setup', '--backend', backend]
+  for (const key of SETUP_STRING_FIELDS) {
+    if (typeof fields[key] === 'string' && fields[key] !== '') {
+      tokens.push(`--${key}`, fields[key])
+    }
+  }
+  if (typeof fields.insecure === 'boolean') {
+    // `--insecure` is a kernel switch, so a bare `--insecure false` would not
+    // clear it. The `=0`/`=1` form is parsed as an option and persisted as 0/1.
+    tokens.push(`--insecure=${fields.insecure ? '1' : '0'}`)
+  }
+  return tokens
+}
+
+/**
+ * Deep-copy a kernel payload for the browser while dropping any `command`
+ * fields and replacing every occurrence of the submitted token.
+ */
+function scrubSetupValue(value, secrets, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    let out = value
+    for (const secret of secrets) {
+      if (typeof secret === 'string' && secret !== '') {
+        out = out.split(secret).join('[redacted]')
+      }
+    }
+    return out
+  }
+  if (value === null || typeof value !== 'object') return value
+  if (seen.has(value)) return null
+  seen.add(value)
+  if (Array.isArray(value)) {
+    return value.map(item => scrubSetupValue(item, secrets, seen))
+  }
+  const out = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (key.toLowerCase() === 'command') continue
+    let safeKey = key
+    for (const secret of secrets) {
+      if (typeof secret === 'string' && secret !== '') {
+        safeKey = safeKey.split(secret).join('[redacted]')
+      }
+    }
+    if (safeKey === '__proto__' || safeKey === 'constructor' || safeKey === 'prototype') {
+      continue
+    }
+    out[safeKey] = scrubSetupValue(item, secrets, seen)
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +999,146 @@ export function apply(ctx, config = {}) {
         'vm-bridge: screenshot route',
       )
 
+      // GET (Upgrade: websocket) /vm-bridge/screenshot/stream?vm=<id>&session=<owner>
+      // Pushes PNG frames over a real RFC 6455 WebSocket. Authentication uses the
+      // same browser-session rejection as the HTTP routes. The kernel still owns
+      // capture and authorization; this route only transports frames.
+      scope.effect(
+        () =>
+          scope.webServer.registerUpgrade({
+            path: '/vm-bridge/screenshot/stream',
+            handler: (request, socket, head) => {
+              const rejection = ctx.get('connection')?.requestRejection?.(request)
+              if (rejection !== undefined && rejection !== null) {
+                socket.write(
+                  `HTTP/1.1 ${rejection} ${rejection === 403 ? 'Forbidden' : 'Unauthorized'}\r\n`
+                  + 'Connection: close\r\nCache-Control: no-store\r\n\r\n',
+                )
+                socket.destroy()
+                return
+              }
+              const params = queryOf(request)
+              const vmId = params.get('vm') ?? ''
+              const owner = params.get('session') ?? ''
+              if (vmId === '') {
+                socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+                socket.destroy()
+                return
+              }
+              const tempFile = path.join(
+                os.tmpdir(),
+                `vmbridge-live-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.png`,
+              )
+              const handle = startScreenshotStream({
+                req: request,
+                socket,
+                head,
+                capture: async () => {
+                  const capture = await call(
+                    owner,
+                    [
+                      'screen',
+                      'capture',
+                      '--id',
+                      vmId,
+                      '--out',
+                      tempFile,
+                      '--purpose',
+                      'management UI live preview',
+                    ],
+                    { timeoutMs: 60_000 },
+                  )
+                  const file = capture?.path
+                  if (typeof file !== 'string' || !fs.existsSync(file)) {
+                    throw new Error('capture produced no readable file')
+                  }
+                  return {
+                    bytes: fs.readFileSync(file),
+                    width: capture.width,
+                    height: capture.height,
+                  }
+                },
+                intervalMs: 700,
+              })
+              socket.once('close', () => {
+                handle.close()
+                try {
+                  fs.rmSync(tempFile, { force: true })
+                } catch {
+                  // the temp file is best-effort cleanup
+                }
+              })
+            },
+          }),
+        'vm-bridge: screenshot stream upgrade route',
+      )
+
+      // POST /vm-bridge/backend/setup
+      // Body: { backend, endpoint?, token?, node?, storage?, bridge?, insecure? }
+      // The token is only forwarded to the kernel's `setup --token` flag (which
+      // persists it through the kernel credential store). It is never returned,
+      // logged or included in any error payload.
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'exact',
+            path: '/vm-bridge/backend/setup',
+            handler: async (request, response) => {
+              if (rejectUnauthorized(request, response)) return
+              if ((request.method ?? 'GET').toUpperCase() !== 'POST') {
+                sendJson(response, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED' } })
+                return
+              }
+              const chunks = []
+              let size = 0
+              for await (const chunk of request) {
+                const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
+                size += buffer.length
+                if (size > SETUP_BODY_LIMIT) {
+                  sendJson(response, 413, {
+                    ok: false,
+                    error: { code: 'PAYLOAD_TOO_LARGE', message: 'setup body is too large' },
+                  })
+                  return
+                }
+                chunks.push(buffer)
+              }
+              const raw = Buffer.concat(chunks).toString('utf8')
+              let payload
+              try {
+                payload = JSON.parse(raw === '' ? '{}' : raw)
+              } catch {
+                sendJson(response, 400, {
+                  ok: false,
+                  error: { code: 'INVALID_ARGUMENT', message: 'setup body must be valid JSON' },
+                })
+                return
+              }
+              const parsed = parseSetupPayload(payload)
+              if (!parsed.ok) {
+                sendJson(response, 400, parsed)
+                return
+              }
+              const secrets = typeof parsed.fields.token === 'string' ? [parsed.fields.token] : []
+              try {
+                const tokens = buildSetupTokens(parsed.backend, parsed.fields)
+                const data = await call('', tokens, { redactCommand: true })
+                sendJson(response, 200, { ok: true, data: scrubSetupValue(data, secrets) })
+              } catch (error) {
+                const rawError = error?.payload ?? { code: 'KERNEL_ERROR', message: String(error) }
+                const cleaned = scrubSetupValue(rawError, secrets)
+                sendJson(response, 200, {
+                  ok: false,
+                  error: isRecord(cleaned) && typeof cleaned.code === 'string'
+                    ? cleaned
+                    : { code: 'KERNEL_ERROR', message: String(cleaned?.message ?? 'setup failed') },
+                })
+              }
+            },
+          }),
+        'vm-bridge: backend setup route',
+      )
+
       // POST /vm-bridge/action  { session, action, id, purpose }
       const ACTION_COMMANDS = {
         start: ['vm', 'start'],
@@ -977,4 +1219,13 @@ export function apply(ctx, config = {}) {
 
 // Exported for the drift test: the harness tool table must match the kernel's
 // MCP catalog.
-export const __internals = { TOOLS, paramsToArgv, flagName, applyEvent, stateSchema }
+export const __internals = {
+  TOOLS,
+  paramsToArgv,
+  flagName,
+  applyEvent,
+  stateSchema,
+  parseSetupPayload,
+  buildSetupTokens,
+  scrubSetupValue,
+}

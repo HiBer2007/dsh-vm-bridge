@@ -1,7 +1,8 @@
 {
   "meta": {
     "title": "VM bridge",
-    "description": "Creates and drives virtual machines through the vmbridge kernel: 20 session-scoped tools for Hyper-V, VMware, VirtualBox, QEMU/VNC, Proxmox VE and Windows Sandbox, with read-only preset disks, sandbox expiry, screen capture, input injection and a management UI."
+    "description": "Creates and drives virtual machines through the vmbridge kernel: 20 session-scoped tools for Hyper-V, VMware, VirtualBox, QEMU/VNC, Proxmox VE and Windows Sandbox, with read-only preset disks, sandbox expiry, screen capture, input injection and a management UI.",
+    "detail": "docs/DETAIL.md"
   },
   "panel": {
     "title": "Virtual machines",
@@ -27,6 +28,46 @@
     "no_expiry": "No expiry",
     "my_vms": "Mine",
     "all_vms": "All visible",
-    "owner": "Owner"
+    "owner": "Owner",
+    "id": "ID",
+    "name": "Name",
+    "available": "Available",
+    "implemented": "Implemented",
+    "modes": "Modes",
+    "reason": "Reason",
+    "active": "Current",
+    "capability_summary": "Capabilities"
+  },
+  "note": {
+    "backend_hint": "Choose a backend and fill in its connection settings here; saving runs the kernel setup and refreshes the state. You can still run `vmbridge setup --backend <id>` in the kernel."
+  },
+  "setup": {
+    "title": "Backend setup wizard",
+    "select": "Choose a backend",
+    "fields": "Connection settings",
+    "endpoint": "Endpoint",
+    "placeholder_endpoint": "https://pve.example:8006",
+    "placeholder_remote_endpoint": "host or https://host:port",
+    "token": "API token",
+    "placeholder_token": "user@realm!tokenid=secret",
+    "token_hint": "The password input never echoes an existing token. The token goes only to the authenticated Host route, never into page state or logs, and the input is cleared immediately after submit. Leave it blank to keep the current token.",
+    "node": "Node",
+    "placeholder_node": "pve1",
+    "storage": "Storage",
+    "placeholder_storage": "local-lvm",
+    "bridge": "Bridge",
+    "placeholder_bridge": "vmbr0",
+    "insecure": "Skip TLS certificate verification (insecure)",
+    "optional": "Optional; leave blank to keep the current setting or kernel default",
+    "pve_note": "Proxmox VE needs a remote endpoint and API token; node, storage and bridge are optional.",
+    "hyperv_note": "Hyper-V accepts an optional remote endpoint; leave blank for local Hyper-V.",
+    "local_note": "QEMU / VMware / VirtualBox normally use local settings; endpoint is optional.",
+    "no_remote_note": "This backend needs no remote connection settings; select it and save to switch.",
+    "save": "Save and switch",
+    "saving": "Saving…",
+    "saved": "Saved; backend state refreshed",
+    "warnings": "Kernel warnings",
+    "failed": "Save failed",
+    "need_backend": "Choose a backend first"
   }
 }

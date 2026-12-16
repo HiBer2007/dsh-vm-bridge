@@ -55,6 +55,25 @@ struct VmRuntimeState {
   Json detail = Json::object();
 };
 
+// Snapshot JSON shape shared by every backend and by the CLI:
+//   { name, description, created_at, state, ...backend extras }
+// created_at/state are null when the backend cannot determine them.
+struct SnapshotInfo {
+  std::string name;
+  std::string description;
+  std::string created_at;  // ISO-8601 when known
+  std::string state;       // VM state recorded by the snapshot, when known
+  Json extra = Json::object();
+};
+
+Json snapshot_to_json(const SnapshotInfo& snapshot);
+
+// Snapshot names are limited to the portable Proxmox-compatible form so one
+// validated name works with QEMU, VMware, VirtualBox, PVE and Hyper-V:
+// ^[A-Za-z][A-Za-z0-9_-]{1,39}$ (2-40 characters, starts with a letter).
+bool valid_snapshot_name(const std::string& name) noexcept;
+void require_valid_snapshot_name(const std::string& name);
+
 struct BackendEnv {
   const Paths* paths = nullptr;
   Store* store = nullptr;
@@ -129,6 +148,20 @@ class Backend {
   virtual VmRuntimeState state(const BackendEnv& env, const std::string& ref) = 0;
   virtual void configure(const BackendEnv& env, const std::string& ref,
                          const Json& changes) = 0;
+
+  // -- snapshots -----------------------------------------------------------
+  // Backends without snapshot support keep capabilities().snapshot == false
+  // and inherit these NOT_IMPLEMENTED defaults; the CLI turns that capability
+  // into BACKEND_UNSUPPORTED before calling them.
+  virtual SnapshotInfo snapshot_create(const BackendEnv& env, const std::string& ref,
+                                       const std::string& name,
+                                       const std::string& description);
+  virtual std::vector<SnapshotInfo> snapshot_list(const BackendEnv& env,
+                                                  const std::string& ref);
+  virtual SnapshotInfo snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                        const std::string& name);
+  virtual void snapshot_delete(const BackendEnv& env, const std::string& ref,
+                               const std::string& name);
 
   // -- preset disks (M2) ---------------------------------------------------
   // Sealing a VM into a preset needs a real disk export; differencing clones

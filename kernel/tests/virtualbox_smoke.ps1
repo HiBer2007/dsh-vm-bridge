@@ -50,7 +50,8 @@ try {
     $caps = $test.json.data.capabilities
     $test.exit -eq 0 -and $test.json.data.passed -eq $true -and
       $caps.screenshot -eq 'full' -and $caps.input -eq 'keyboard' -and
-      $caps.remote_connect -eq $false -and $caps.sandbox_disks -eq $true
+      $caps.remote_connect -eq $false -and $caps.sandbox_disks -eq $true -and
+      $caps.snapshot -eq $true
   }
 
   Check 'setup selects VirtualBox' {
@@ -102,6 +103,24 @@ try {
       $connect.exit -eq 1 -and $connect.json.error.code -eq 'BACKEND_UNSUPPORTED'
   }
 
+  Check 'VirtualBox snapshots take/list while running and refuse a running restore' {
+    $create = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name',
+      'vbox-snap', '--description', 'before stop', '--purpose', 'virtualbox smoke snapshot')
+    if ($create.exit -ne 0) { throw "VirtualBox snapshot create failed: $($create.raw)" }
+    $dup = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name', 'vbox-snap')
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $snap = $list.json.data.snapshots | Where-Object { $_.name -eq 'vbox-snap' } |
+      Select-Object -First 1
+    $conflict = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name',
+      'vbox-snap')
+    return $create.exit -eq 0 -and $create.json.data.state -eq 'running' -and
+      $create.json.data.description -eq 'before stop' -and $create.json.data.created_at -and
+      $dup.exit -eq 1 -and $dup.json.error.code -eq 'ALREADY_EXISTS' -and
+      $list.exit -eq 0 -and ($null -ne $snap) -and
+      $snap.description -eq 'before stop' -and $snap.state -eq 'running' -and
+      $conflict.exit -eq 1 -and $conflict.json.error.code -eq 'CONFLICT'
+  }
+
   Check 'pause, resume, and power-off use VBoxManage controlvm' {
     $pause = Invoke-Vmbridge @('vm', 'pause', $script:vmId)
     $paused = Invoke-Vmbridge @('vm', 'state', $script:vmId)
@@ -110,6 +129,32 @@ try {
     $pause.exit -eq 0 -and $pause.json.data.state -eq 'paused' -and
       $paused.json.data.state -eq 'paused' -and
       $resume.exit -eq 0 -and $resume.json.data.state -eq 'running' -and
+      $stop.exit -eq 0 -and $stop.json.data.state -eq 'off'
+  }
+
+  Check 'VirtualBox snapshots list, restore and delete while powered off' {
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name',
+      'vbox-snap')
+    if ($restore.exit -ne 0) { throw "VirtualBox snapshot restore failed: $($restore.raw)" }
+    $state = Invoke-Vmbridge @('vm', 'state', $script:vmId)
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name',
+      'vbox-snap')
+    $gone = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $missing = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name',
+      'vbox-snap')
+    $missingDelete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name',
+      'vbox-snap')
+    $stop = Invoke-Vmbridge @('vm', 'stop', $script:vmId)
+    return $list.exit -eq 0 -and
+      @($list.json.data.snapshots | Where-Object { $_.name -eq 'vbox-snap' }).Count -eq 1 -and
+      $restore.exit -eq 0 -and $restore.json.data.restored -eq $true -and
+      $restore.json.data.state -in @('off', 'running', 'paused', 'saved') -and
+      $state.exit -eq 0 -and $state.json.data.state -eq $restore.json.data.state -and
+      $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true -and
+      $gone.exit -eq 0 -and $gone.json.data.total -eq 0 -and
+      $missing.exit -eq 1 -and $missing.json.error.code -eq 'NOT_FOUND' -and
+      $missingDelete.exit -eq 1 -and $missingDelete.json.error.code -eq 'NOT_FOUND' -and
       $stop.exit -eq 0 -and $stop.json.data.state -eq 'off'
   }
 

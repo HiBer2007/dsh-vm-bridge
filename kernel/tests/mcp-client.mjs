@@ -256,8 +256,8 @@ try {
     }),
   );
   check(
-    "delegate elevation stays reserved for the DSH plugin",
-    privilegeGate?.error?.code === "NOT_IMPLEMENTED",
+    "delegate elevation falls back to uac-self for an unknown operation reference",
+    privilegeGate?.error?.code === "NOT_FOUND",
   );
 
   // ---- error paths -----------------------------------------------------

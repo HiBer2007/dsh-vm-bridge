@@ -105,6 +105,55 @@ try {
       $running.json.data.state -eq 'running'
   }
 
+  Check 'real QEMU qcow2 snapshots create/list/restore/delete through QMP HMP' {
+    $create = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name',
+      'qemu-snap', '--description', 'real qemu snapshot', '--purpose', 'qemu real snapshot')
+    if ($create.exit -ne 0) { throw "snapshot create failed: $($create.raw)" }
+    $dup = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name', 'qemu-snap')
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $snap = $list.json.data.snapshots | Where-Object { $_.name -eq 'qemu-snap' } |
+      Select-Object -First 1
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name', 'qemu-snap')
+    $missing = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name', 'no-such-snap')
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name', 'qemu-snap')
+    $gone = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $again = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name', 'qemu-snap')
+    return $create.exit -eq 0 -and $create.json.data.name -eq 'qemu-snap' -and
+      $create.json.data.description -eq 'real qemu snapshot' -and
+      $create.json.data.state -eq 'running' -and $dup.exit -eq 1 -and
+      $dup.json.error.code -eq 'ALREADY_EXISTS' -and $list.exit -eq 0 -and
+      ($null -ne $snap) -and $snap.state -eq 'running' -and
+      $snap.description -eq 'real qemu snapshot' -and
+      $restore.exit -eq 0 -and $restore.json.data.restored -eq $true -and
+      $restore.json.data.state -eq 'running' -and $missing.exit -eq 1 -and
+      $missing.json.error.code -eq 'NOT_FOUND' -and $delete.exit -eq 0 -and
+      $gone.exit -eq 0 -and $gone.json.data.total -eq 0 -and $again.exit -eq 1 -and
+      $again.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'real QEMU snapshots work while paused and persist across a VM restart' {
+    $pause = Invoke-Vmbridge @('vm', 'pause', $script:vmId)
+    $create = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name',
+      'paused-snap', '--description', 'paused snapshot')
+    if ($create.exit -ne 0) { throw "paused snapshot create failed: $($create.raw)" }
+    $pausedList = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $resume = Invoke-Vmbridge @('vm', 'resume', $script:vmId)
+    $stop = Invoke-Vmbridge @('vm', 'stop', $script:vmId)
+    $start = Invoke-Vmbridge @('vm', 'start', $script:vmId)
+    $afterRestart = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $snap = $afterRestart.json.data.snapshots |
+      Where-Object { $_.name -eq 'paused-snap' } | Select-Object -First 1
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name', 'paused-snap')
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name', 'paused-snap')
+    return $pause.exit -eq 0 -and $create.exit -eq 0 -and
+      $create.json.data.state -eq 'paused' -and $pausedList.exit -eq 0 -and
+      @($pausedList.json.data.snapshots | Where-Object { $_.name -eq 'paused-snap' }).Count -eq 1 -and
+      $resume.exit -eq 0 -and $stop.exit -eq 0 -and $start.exit -eq 0 -and
+      $afterRestart.exit -eq 0 -and ($null -ne $snap) -and $snap.state -eq 'paused' -and
+      $restore.exit -eq 0 -and $restore.json.data.restored -eq $true -and
+      $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true
+  }
+
   Check 'stop and delete clean up the real QEMU process and files' {
     $stop = Invoke-Vmbridge @('vm', 'stop', $script:vmId)
     $delete = Invoke-Vmbridge @('vm', 'delete', $script:vmId)

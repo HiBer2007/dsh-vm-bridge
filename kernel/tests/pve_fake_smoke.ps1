@@ -84,7 +84,12 @@ try {
     $caps = $r.json.data.capabilities
     $r.exit -eq 0 -and $r.json.data.passed -eq $true -and
       $caps.screenshot -eq 'full' -and $caps.input -eq 'full' -and
-      $caps.sandbox_disks -eq $false -and $caps.remote_connect -eq $true
+      $caps.sandbox_disks -eq $false -and $caps.remote_connect -eq $true -and
+      $caps.snapshot -eq $true -and $caps.preset_style -eq 'none' -and
+      $caps.extra.note -match 'template=<template vmid>' -and
+      $caps.extra.note -match 'import_from=' -and
+      $caps.extra.note -match 'sandbox_disks=false' -and
+      $caps.extra.note -match 'BACKEND_UNSUPPORTED'
   }
 
   $vmId = $null
@@ -110,16 +115,51 @@ try {
       $vm.scsi0 -eq 'local-lvm:3'
   }
 
+  Check 'PVE template clone refuses a non-template source before cloning' {
+    $before = @((Get-FakeState).vms).Count
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-bad-clone', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--extra', 'template=100')
+    $state = Get-FakeState
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT' -and
+      @($state.vms).Count -eq $before -and
+      @($state.requests | Where-Object { $_.path -like '*/clone' }).Count -eq 0
+  }
+
   Check 'vm start reaches the PVE running state' {
     $r = Invoke-Vmbridge @('vm', 'start', $script:vmId)
     $r.exit -eq 0 -and $r.json.data.state -eq 'running'
   }
 
-  Check 'connect info returns a noVNC URL for the PVE node' {
+  Check 'connect info returns the PVE vncproxy ticket, port and WebSocket URL' {
     $r = Invoke-Vmbridge @('connect', 'info', '--id', $script:vmId)
-    $r.exit -eq 0 -and $r.json.data.kind -eq 'novnc' -and
-      $r.json.data.url -match 'vmid=100' -and $r.json.data.url -match 'node=pve1' -and
-      $r.json.data.running -eq $true
+    $d = $r.json.data
+    $ticket = 'ticket-100:root@pam'
+    $expectedWs = 'ws://127.0.0.1:5900/api2/json/nodes/pve1/qemu/100/vncwebsocket' +
+      '?port=5900&vncticket=ticket-100%3Aroot%40pam'
+    $state = Get-FakeState
+    $proxyCalls = @($state.requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -eq '/nodes/pve1/qemu/100/vncproxy' -and
+        $_.body -match '(^|&)websocket=1(&|$)'
+    })
+    $records = Get-ChildItem -LiteralPath (Join-Path $script:Root 'images/pve') -Recurse -File
+    $leaked = @($records | Where-Object {
+      (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match
+        [regex]::Escape($ticket)
+    })
+    $audit = Invoke-Vmbridge @('audit', 'list', '--vm', $script:vmId, '--limit', '50')
+    $auditLeak = $audit.raw -match [regex]::Escape($ticket) -or
+      $audit.raw -match [regex]::Escape('ticket-100%3Aroot%40pam')
+    $r.exit -eq 0 -and $d.kind -eq 'novnc' -and
+      $d.address -eq $script:Endpoint -and $d.url -match 'vmid=100' -and
+      $d.url -match 'node=pve1' -and $d.running -eq $true -and
+      $d.one_time_credential -eq $ticket -and $d.vncticket -eq $ticket -and
+      $d.port -eq 5900 -and $d.password -eq 'vnc-fixed-password' -and
+      $null -eq $d.expires_at -and $d.websocket_url -eq $expectedWs -and
+      $d.note -match 'not a browser cookie' -and
+      $d.note -match 'authenticated PVE web session' -and
+      $d.websocket_url -notmatch [regex]::Escape($ticket) -and
+      $proxyCalls.Count -ge 1 -and $leaked.Count -eq 0 -and
+      $audit.exit -eq 0 -and -not $auditLeak
   }
 
   Check 'screen capture reads RFB through the PVE WebSocket' {
@@ -148,9 +188,70 @@ try {
       $running.json.data.state -eq 'running'
   }
 
+  Check 'PVE snapshots create and list against the API' {
+    $create = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name',
+      'pve-snap', '--description', 'before rollback', '--purpose', 'pve fake snapshot')
+    if ($create.exit -ne 0) { throw "PVE snapshot create failed: $($create.raw)" }
+    $dup = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name', 'pve-snap')
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $snap = $list.json.data.snapshots | Where-Object { $_.name -eq 'pve-snap' } |
+      Select-Object -First 1
+    $state = Get-FakeState
+    $vm = $state.vms | Where-Object { $_.vmid -eq '100' } | Select-Object -First 1
+    return $create.exit -eq 0 -and $create.json.data.name -eq 'pve-snap' -and
+      $create.json.data.description -eq 'before rollback' -and
+      $create.json.data.state -eq 'running' -and $create.json.data.created_at -and
+      $dup.exit -eq 1 -and $dup.json.error.code -eq 'ALREADY_EXISTS' -and
+      $list.exit -eq 0 -and $list.json.data.total -eq 1 -and ($null -ne $snap) -and
+      $snap.description -eq 'before rollback' -and $snap.state -eq 'running' -and
+      @($vm.snapshots | Where-Object { $_.name -eq 'pve-snap' }).Count -eq 1
+  }
+
+  Check 'PVE snapshot rollback restores the recorded running state' {
+    $pause = Invoke-Vmbridge @('vm', 'pause', $script:vmId)
+    $paused = Invoke-Vmbridge @('vm', 'state', $script:vmId)
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name', 'pve-snap')
+    if ($restore.exit -ne 0) { throw "PVE snapshot rollback failed: $($restore.raw)" }
+    $running = Invoke-Vmbridge @('vm', 'state', $script:vmId)
+    return $pause.exit -eq 0 -and $paused.json.data.state -eq 'paused' -and
+      $restore.exit -eq 0 -and $restore.json.data.restored -eq $true -and
+      $restore.json.data.state -eq 'running' -and $running.json.data.state -eq 'running'
+  }
+
+  Check 'PVE snapshot delete works and missing snapshots are NOT_FOUND' {
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name', 'pve-snap')
+    $gone = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $missing = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name', 'pve-snap')
+    $missingDelete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name',
+      'pve-snap')
+    $state = Get-FakeState
+    $vm = $state.vms | Where-Object { $_.vmid -eq '100' } | Select-Object -First 1
+    return $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true -and
+      $gone.exit -eq 0 -and $gone.json.data.total -eq 0 -and
+      $missing.exit -eq 1 -and $missing.json.error.code -eq 'NOT_FOUND' -and
+      $missingDelete.exit -eq 1 -and $missingDelete.json.error.code -eq 'NOT_FOUND' -and
+      @($vm.snapshots).Count -eq 0
+  }
+
   Check 'shutdown reports the stopped PVE state' {
     $r = Invoke-Vmbridge @('vm', 'shutdown', $script:vmId)
     $r.exit -eq 0 -and $r.json.data.state -eq 'off'
+  }
+
+  Check 'connect info omits the vncproxy ticket for a stopped VM' {
+    $before = @((Get-FakeState).requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -like '*/vncproxy'
+    }).Count
+    $r = Invoke-Vmbridge @('connect', 'info', '--id', $script:vmId)
+    $after = @((Get-FakeState).requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -like '*/vncproxy'
+    }).Count
+    $d = $r.json.data
+    $r.exit -eq 0 -and $d.kind -eq 'novnc' -and $d.running -eq $false -and
+      $null -eq $d.one_time_credential -and $null -eq $d.vncticket -and
+      $null -eq $d.port -and $null -eq $d.password -and
+      $null -eq $d.websocket_url -and $after -eq $before -and
+      $d.note -match 'No vncproxy ticket'
   }
 
   Check 'vm delete calls the PVE DELETE endpoint and removes the record' {
@@ -158,6 +259,70 @@ try {
     $state = Get-FakeState
     $r.exit -eq 0 -and $r.json.data.deleted -eq $true -and
       @($state.deleted | Where-Object { $_ -eq '100' }).Count -eq 1
+  }
+
+  Check 'PVE linked clone from a template applies name, CPU and memory' {
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-cloned', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--cpu', '3', '--mem', '768', '--disk', '8',
+      '--extra', 'template=9000')
+    if ($r.exit -ne 0) { throw "PVE template clone failed: $($r.raw)" }
+    $state = Get-FakeState
+    $vm = $state.vms | Where-Object { $_.name -eq 'pve-cloned' } | Select-Object -First 1
+    $cloneCall = @($state.requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -eq '/nodes/pve1/qemu/9000/clone'
+    })
+    $configCall = @($state.requests | Where-Object {
+      $_.method -eq 'PUT' -and $_.path -eq "/nodes/pve1/qemu/$($vm.vmid)/config"
+    })
+    $ok = $r.exit -eq 0 -and $null -ne $vm -and $vm.vmid -ne '9000' -and
+      $vm.name -eq 'pve-cloned' -and $vm.memory -eq 768 -and $vm.cores -eq 3 -and
+      $vm.scsi0 -eq 'local-lvm:base-9000-disk-0' -and $vm.status -eq 'stopped' -and
+      $null -eq $vm.template -and $cloneCall.Count -eq 1 -and
+      $cloneCall[0].body -match '(^|&)full=0(&|$)' -and $configCall.Count -eq 1
+    if (-not $ok) {
+      throw "clone assertions failed: name=$($vm.name) memory=$($vm.memory) cores=$($vm.cores) vmid=$($vm.vmid) scsi0=$($vm.scsi0) status=$($vm.status) template=$($vm.template) cloneCalls=$($cloneCall.Count) cloneBody=$($cloneCall[0].body) configCalls=$($configCall.Count)"
+    }
+    $delete = Invoke-Vmbridge @('vm', 'delete', '--id', $r.json.data.id)
+    $after = Get-FakeState
+    if (-not ($delete.exit -eq 0 -and
+      @($after.deleted | Where-Object { $_ -eq $vm.vmid }).Count -eq 1)) {
+      throw "cloned VM delete failed: vmid=$($vm.vmid) deleted=$($after.deleted -join ',') response=$($delete.raw)"
+    }
+    return $true
+  }
+
+  Check 'PVE import_from passes the pre-available image to scsi0' {
+    $r = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-imported', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--extra', 'storage=local-lvm', '--extra',
+      'import_from=local:import/base.qcow2')
+    if ($r.exit -ne 0) { throw "PVE import_from create failed: $($r.raw)" }
+    $state = Get-FakeState
+    $vm = $state.vms | Where-Object { $_.name -eq 'pve-imported' } | Select-Object -First 1
+    $createCall = @($state.requests | Where-Object {
+      $_.method -eq 'POST' -and $_.path -eq '/nodes/pve1/qemu'
+    }) | Select-Object -Last 1
+    $ok = $r.exit -eq 0 -and $null -ne $vm -and
+      $vm.scsi0 -eq 'local-lvm:0,import-from=local:import/base.qcow2' -and
+      $createCall.body -match 'scsi0=local-lvm%3A0%2Cimport-from%3Dlocal%3Aimport%2Fbase.qcow2' -and
+      $vm.status -eq 'stopped'
+    $delete = Invoke-Vmbridge @('vm', 'delete', '--id', $r.json.data.id)
+    return $ok -and $delete.exit -eq 0
+  }
+
+  Check 'PVE rejects malformed template/import_from options before calling PVE' {
+    $before = @((Get-FakeState).requests).Count
+    $badTemplate = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-bad', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--extra', 'template=abc')
+    $badImport = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-bad', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--extra', 'import_from=local:import/a,b')
+    $both = Invoke-Vmbridge @('vm', 'create', '--name', 'pve-bad', '--disposition',
+      'sandbox', '--expire-at', '+1h', '--extra', 'template=9000', '--extra',
+      'import_from=local:import/base.qcow2')
+    $after = @((Get-FakeState).requests).Count
+    $badTemplate.exit -eq 1 -and $badTemplate.json.error.code -eq 'INVALID_ARGUMENT' -and
+      $badImport.exit -eq 1 -and $badImport.json.error.code -eq 'INVALID_ARGUMENT' -and
+      $both.exit -eq 1 -and $both.json.error.code -eq 'INVALID_ARGUMENT' -and
+      $after -eq $before
   }
 
   Check 'local preset disks are refused for PVE instead of pretending to clone' {

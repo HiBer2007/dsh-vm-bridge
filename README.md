@@ -2,9 +2,9 @@
 
 统一虚拟机管理组件：以 C++ Kernel（`vmbridge` CLI）为核心，把 Hyper-V、VMware Workstation Pro、Oracle VM VirtualBox、QEMU(+VNC)、Proxmox VE 与 Windows Sandbox 的虚拟机操作——创建/配置、电源与状态、内部画面、远程连接、鼠标键盘——统一为一套 API，并在其上提供 **MCP 交互通道**与 **DeepSeek Harness（DSH）插件交互通道**（AI 工具 + Web 界面：监视页、侧边栏、虚拟机列表与管理、后端设置、预设磁盘、授权、审计）。
 
-> 状态：**M0–M6 已完成**，**M7 后端已全部落地**。7 个后端（mock、Hyper-V、VMware Workstation、VirtualBox、QEMU、Proxmox VE、Windows Sandbox）均提供真实实现，不再有探测桩。已在本机实测：**VMware Workstation 17.6.4**、**VirtualBox 7.2.24**（从清华 TUNA 镜像下载安装）、**QEMU 11.1.4**（从清华 TUNA 镜像经 MSYS2 安装）；**PVE** 用无依赖的 fake PVE HTTPS API + VNC-over-WebSocket 服务做了完整 REST/画面/键鼠测试。Hyper-V 因本机 Windows 11 家庭版没有 `vmms` 服务，只完成 PowerShell 后端实现与静态审查，未做真机验证。
+> 状态：**M0–M7 已完成，M8 主体已落地**。7 个后端均提供真实实现，并补齐了 VM 快照、M8 Guest Agent（`vmbr-agent`）、Hyper-V WMI 原生画面/键鼠、VirtualBox 条件 VNC 扩展支持、QEMU over SSH 远程模式、PVE noVNC 票据、插件后端设置向导、CLI delegate 回退与 WebSocket 实时画面流。已在本机实测：**VMware Workstation 17.6.4**、**VirtualBox 7.2.24**、**QEMU 11.1.4**（TUNA/ MSYS2）；**PVE** 用 fake HTTPS API + VNC-over-WebSocket 服务测试。Hyper-V 因本机 Windows 11 家庭版没有 `vmms` 服务，只完成实现与静态/纯函数测试。
 >
-> 最终验证（2026-12-16）：`ctest` **8/8 通过**（含真实 VMware / QEMU / VirtualBox smoke、PVE fake smoke），doctest **105 cases / 812 assertions** 全通过，插件 Host 测试 **7/7** 通过。
+> 最终验证（2026-12-16）：9 项不触发 UAC 的 CTest 全部通过；doctest **125 cases / 1155 assertions** 全通过；插件 Host/Render/WebSocket 测试 **28/28** 通过；`agent_smoke` 与 `agent_host_smoke` 均通过。`cli_smoke` 含有真实 `uac-self` 提权往返，按用户要求不再自动触发 UAC，未在本轮改动后重跑。
 
 ## 特性（设计目标）
 
@@ -21,9 +21,14 @@
 - Windows Sandbox 后端：生成 `.wsb`（网络/vGPU/内存、只读映射的共享目录与预设目录、登录脚本）；没有截图、键鼠、远程控制台 API，能力矩阵如实声明；`setup --backend windows-sandbox` 自动进入仅沙箱模式
 - QEMU 后端：`qemu-img` 创建 qcow2 盘与 backing-file 差分盘，逐 VM 启动 `qemu-system-x86_64`，VNC 仅绑定回环，QMP 负责暂停/恢复/ACPI 关机，另有 `--extra whpx` 与 `--extra virtio` 可选
 - VMware 后端：`vmrun`/`vmware-vdiskmanager` 管理 VMX 与磁盘，VMX 内嵌 VNC 绑定 `127.0.0.1`，截图/键鼠走共享 RFB 客户端；预设封盘为独立 VMDK 拷贝（不是 linked clone），子盘为完整 VMDK 拷贝
-- VirtualBox 后端：`VBoxManage` 管理 VDI、差分介质与 VM；截图走 `controlvm screenshotpng` 并用 WIC 解码，键盘输入走 `keyboardputstring`/`keyboardputscancode`。该后端如实声明 `input: keyboard`：鼠标注入/远程控制台需要 VNC 扩展包或 Guest Additions，当前未提供
-- PVE 后端：WinHTTP 调 HTTPS REST API（API Token 用 DPAPI 加密保存在 `credentials.dat`），创建/配置/启停/删除；画面与键鼠通过 PVE VNC WebSocket 复用 RFB 客户端；不支持本地镜像预设（`sandbox_disks:false`）
-- Hyper-V 后端：PowerShell 5.1 调用 Hyper-V 模块，支持本地或 PowerShell Remoting `--endpoint`；能力声明 `screenshot:none`/`input:none`，远程控制台通过 `connect info` 返回 `vmconnect`
+- VirtualBox 后端：`VBoxManage` 管理 VDI、差分介质与 VM；无 VNC 扩展时走 `controlvm screenshotpng` + WIC 与键盘输入，检测到 VNC 扩展包时自动切换到内置 VRDE VNC 并开放鼠标/远程控制台；能力位如实随扩展包存在状态变化
+- PVE 后端：WinHTTP 调 HTTPS REST API（API Token 用 DPAPI 加密保存在 `credentials.dat`），创建/配置/启停/删除；画面与键鼠通过 PVE VNC WebSocket 复用 RFB 客户端；`connect info` 返回 vncproxy 票据、密码与 WebSocket URL（浏览器仍需 PVE 网页登录）；本地镜像预设不支持（`sandbox_disks:false`），支持 `--extra template=<vmid>` 与 `--extra import_from=<pve-volume>` 导入路径
+- Hyper-V 后端：PowerShell 5.1 调用 Hyper-V 模块，支持本地或 PowerShell Remoting `--endpoint`；已实现 WMI v2 `GetVirtualSystemThumbnailImage` 截图及 `Msvm_Keyboard`/`Msvm_SyntheticMouse` 原生键鼠，远程模式使用远端 `C:\ProgramData\vmbridge` 路径并禁用本地预设
+- **VM 快照**：`vm snapshot create/list/restore/delete <id>`；mock/QEMU/VMware/VirtualBox/PVE/Hyper-V 各自使用原生快照，Windows Sandbox 诚实地不支持
+- **M8 Guest Agent**：`vmbr-agent.exe` 提供 guest 内桌面 PNG、完整键鼠、进程执行与文件上传/下载；`setup --guest-agent-token` 用 DPAPI 保存 token，VM 可通过 `--extra guest_agent=http://host:48231` 启用，`screen capture`/`input send` 自动优先使用；CLI 另有 `guest info|exec|upload|download`
+- **QEMU over SSH**：`setup --backend qemu --endpoint user@host` 在 POSIX 远程主机运行 QEMU，使用本地 `ssh.exe` 双端口转发 VNC/QMP；远程模式不支持本地预设/ISO 上传
+- **插件**：后端设置向导可切换后端并录入 PVE 凭据；监视页通过 WebSocket `/vm-bridge/screenshot/stream` 接收实时 PNG 帧；包含 `plugin/docs/DETAIL.md`
+- **CLI delegate**：`privilege elevate --mode delegate` 在独立 CLI 中按文档回退为单次 `uac-self` 并注明；DSH 插件的 delegate 路由仍走 harness shell
 
 ## 安装与构建
 

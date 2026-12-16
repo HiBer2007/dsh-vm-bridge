@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -284,6 +285,28 @@ std::string endpoint_url(const PveConfig& config) {
   return base;
 }
 
+// Build the direct API VNC WebSocket URL (the same endpoint open_vnc uses)
+// from the configured PVE host and the port returned by vncproxy. PVE serves
+// this on the node's own TLS port unless the endpoint is plain HTTP.
+std::string vncwebsocket_url(const PveConfig& config, const std::string& ticket,
+                             const std::string& node, const std::string& vmid,
+                             int proxy_port) {
+  const Url url = parse_endpoint(config.endpoint);
+  std::string host = text::to_utf8(url.host);
+  if (host.empty()) {
+    fail(ErrorCode::InvalidArgument,
+         "PVE endpoint does not contain a host for the VNC WebSocket",
+         {{"endpoint", config.endpoint}});
+  }
+  if (host.find(':') != std::string::npos && host.front() != '[') {
+    host = "[" + host + "]";
+  }
+  return std::string(url.https ? "wss://" : "ws://") + host + ":" +
+         std::to_string(proxy_port) + "/api2/json/nodes/" + url_encode(node) +
+         "/qemu/" + url_encode(vmid) + "/vncwebsocket?port=" +
+         std::to_string(proxy_port) + "&vncticket=" + url_encode(ticket);
+}
+
 std::string resolve_node(const BackendEnv& env, const PveConfig& config,
                          const Json& extra) {
   if (extra.contains("node") && extra["node"].is_string()) {
@@ -350,6 +373,75 @@ Json vm_current(const BackendEnv& env, const std::string& node, const std::strin
 std::string vm_state(const BackendEnv& env, const std::string& node,
                      const std::string& vmid) {
   return mapped_status(vm_current(env, node, vmid));
+}
+
+std::string snapshot_path(const Json& record) {
+  return "/nodes/" + url_encode(record.value("node", std::string())) + "/qemu/" +
+         url_encode(record.value("vmid", std::string())) + "/snapshot";
+}
+
+bool json_truthy(const Json& value) {
+  if (value.is_boolean()) return value.get<bool>();
+  if (value.is_number_integer()) return value.get<long long>() != 0;
+  if (value.is_string()) {
+    const std::string lowered = text::to_lower(value.get<std::string>());
+    return lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on";
+  }
+  return false;
+}
+
+std::vector<SnapshotInfo> list_pve_snapshots(const BackendEnv& env, const Json& record) {
+  const std::string node = record.value("node", std::string());
+  const std::string vmid = record.value("vmid", std::string());
+  const Json data = pve_call(env, "GET", snapshot_path(record));
+  if (!data.is_array()) {
+    fail(ErrorCode::BackendError, "PVE snapshot listing was not an array",
+         {{"node", node}, {"vmid", vmid}, {"response", data.dump()}});
+  }
+  const Json metadata =
+      record.contains("snapshots") && record["snapshots"].is_object()
+          ? record["snapshots"]
+          : Json::object();
+  std::vector<SnapshotInfo> out;
+  for (const auto& item : data) {
+    if (!item.is_object()) continue;
+    const std::string name = item.value("name", std::string());
+    if (name.empty() || name == "current") continue;
+    SnapshotInfo info;
+    info.name = name;
+    info.description = item.value("description", std::string());
+    if (item.contains("snaptime") && item["snaptime"].is_number_integer()) {
+      info.created_at = text::to_iso8601(item["snaptime"].get<std::int64_t>());
+    }
+    if (item.contains("vmstate")) info.extra["vmstate"] = json_truthy(item["vmstate"]);
+    if (item.contains("parent") && !item["parent"].is_null()) {
+      info.extra["parent"] = item["parent"];
+    }
+    if (item.contains("running")) {
+      const bool running = json_truthy(item["running"]);
+      info.extra["running"] = running;
+      if (running) info.state = "running";
+    }
+    if (metadata.contains(name) && metadata[name].is_object()) {
+      const Json& meta = metadata[name];
+      const std::string description = meta.value("description", std::string());
+      if (!description.empty()) info.description = description;
+      const std::string created_at = meta.value("created_at", std::string());
+      if (!created_at.empty()) info.created_at = created_at;
+      const std::string state = meta.value("state", std::string());
+      if (!state.empty()) info.state = state;
+    }
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+const SnapshotInfo* find_snapshot(const std::vector<SnapshotInfo>& snapshots,
+                                  const std::string& name) {
+  for (const auto& snapshot : snapshots) {
+    if (snapshot.name == name) return &snapshot;
+  }
+  return nullptr;
 }
 
 void vm_action(const BackendEnv& env, const std::string& node, const std::string& vmid,
@@ -565,17 +657,27 @@ class PveBackend final : public Backend {
     Capabilities caps;
     caps.create = true;
     caps.configure = true;
-    caps.snapshot = false;
+    caps.snapshot = true;
     caps.remote_connect = true;
     caps.sandbox_disks = false;
     caps.screenshot = ScreenshotLevel::Full;
     caps.input = InputLevel::Full;
     caps.preset_style = "none";
     caps.extra = Json{
-        {"note", "PVE HTTPS API (API token stored with DPAPI); RFB over the PVE VNC "
-                 "WebSocket; --extra node=<node> --extra storage=<storage> "
-                 "--extra bridge=<bridge> --extra ostype=<pve ostype> --extra "
-                 "template=<template vmid>; local image presets are not supported"}};
+        {"note", "PVE HTTPS API (API token stored with DPAPI) with qemu snapshots, "
+                 "rollback and RFB over the PVE VNC WebSocket. Options: --extra "
+                 "node=<node> --extra storage=<storage> --extra bridge=<bridge> "
+                 "--extra ostype=<pve ostype>; --extra template=<template vmid> "
+                 "creates a storage-native linked clone; --extra "
+                 "import_from=<pve volume or node path> uses PVE import-from on "
+                 "scsi0 for an image already available to PVE (requires a PVE "
+                 "version/storage with import support, e.g. an import-content "
+                 "volume such as local:import/disk.qcow2). Local --preset image "
+                 "files are NOT uploaded, imported or cloned by this backend "
+                 "(sandbox_disks=false): import the image into PVE first, either "
+                 "as a template for template= or as import content for "
+                 "import_from=, then retry without --preset. A --preset attempt "
+                 "is refused with BACKEND_UNSUPPORTED."}};
     return caps;
   }
 
@@ -585,6 +687,15 @@ class PveBackend final : public Backend {
   }
 
   std::string create(const BackendEnv& env, const VmSpec& spec) override {
+    if (!spec.preset_id.empty() || spec.extra.contains("disk_path") ||
+        spec.extra.contains("preset_id")) {
+      fail(ErrorCode::BackendUnsupported,
+           "PVE cannot attach a local preset image file. Import the image into PVE "
+           "storage first, then create with --extra template=<template vmid> "
+           "(linked clone) or --extra import_from=<pve volume or node path>; "
+           "--preset is not supported by this backend",
+           {{"backend", id()}, {"preset_id", spec.preset_id}});
+    }
     const PveConfig config = load_config(env);
     std::string reason;
     if (!available(&reason)) {
@@ -597,7 +708,81 @@ class PveBackend final : public Backend {
            "local Windows path",
            {{"iso", spec.iso}});
     }
+    auto numeric_vmid = [](const Json& value, const char* option) {
+      std::string raw;
+      if (value.is_string()) {
+        raw = text::trim(value.get<std::string>());
+      } else if (value.is_number_integer()) {
+        raw = value.dump();
+      }
+      bool digits = !raw.empty() && raw.size() <= 9;
+      long long parsed = 0;
+      if (digits) {
+        for (const char c : raw) {
+          if (c < '0' || c > '9') {
+            digits = false;
+            break;
+          }
+          parsed = parsed * 10 + (c - '0');
+        }
+      }
+      if (!digits || parsed < 100) {
+        fail(ErrorCode::InvalidArgument,
+             std::string("PVE --extra ") + option +
+                 " must be a numeric VMID between 100 and 999999999",
+             Json{{"option", std::string(option)}, {"value", value}});
+      }
+      return std::to_string(parsed);
+    };
+    std::string template_id;
+    if (const auto it = spec.extra.find("template"); it != spec.extra.end()) {
+      template_id = numeric_vmid(*it, "template");
+    }
+    std::string import_from;
+    if (const auto it = spec.extra.find("import_from"); it != spec.extra.end()) {
+      if (!it->is_string()) {
+        fail(ErrorCode::InvalidArgument,
+             "PVE --extra import_from needs a PVE volume id or node path",
+             {{"option", "import_from"}});
+      }
+      import_from = text::trim(it->get<std::string>());
+      for (const char raw_char : import_from) {
+        const unsigned char c = static_cast<unsigned char>(raw_char);
+        if (c < 0x20 || c == 0x7f || c == ',') {
+          import_from.clear();
+          break;
+        }
+      }
+      if (import_from.empty()) {
+        fail(ErrorCode::InvalidArgument,
+             "PVE --extra import_from needs a PVE volume id or node path without "
+             "commas or control characters (for example local:import/disk.qcow2)",
+             {{"option", "import_from"}});
+      }
+    }
+    if (!template_id.empty() && !import_from.empty()) {
+      fail(ErrorCode::InvalidArgument,
+           "PVE --extra template and --extra import_from cannot be combined",
+           {{"template", template_id}, {"import_from", import_from}});
+    }
     const std::string node = resolve_node(env, config, spec.extra);
+    // Check the source before asking for a new VMID: a failed validation must
+    // not trigger a cleanup DELETE for an ID that was never allocated.
+    if (!template_id.empty()) {
+      const Json template_config = pve_call(
+          env, "GET", "/nodes/" + url_encode(node) + "/qemu/" +
+                          url_encode(template_id) + "/config");
+      const bool is_template =
+          template_config.is_object() && template_config.contains("template") &&
+          json_truthy(template_config["template"]);
+      if (!is_template) {
+        fail(ErrorCode::InvalidArgument,
+             "PVE VM " + template_id + " is not a template; convert it with the PVE "
+             "UI/CLI before using --extra template",
+             {{"option", "template"}, {"template", template_id}, {"node", node},
+              {"hint", "Convert the source VM to a template first"}});
+      }
+    }
     const Json next = pve_call(env, "GET", "/cluster/nextid");
     const std::string vmid = next.is_string() ? next.get<std::string>() : next.dump();
     if (vmid.empty() || vmid == "null") {
@@ -605,20 +790,19 @@ class PveBackend final : public Backend {
     }
     const std::string ref = text::new_id(12);
     try {
-      const auto template_it = spec.extra.find("template");
-      if (template_it != spec.extra.end() &&
-          (template_it->is_string() || template_it->is_number())) {
-        const std::string template_id =
-            template_it->is_string() ? template_it->get<std::string>() : template_it->dump();
+      if (!template_id.empty()) {
         const Json data = pve_call(
             env, "POST", "/nodes/" + url_encode(node) + "/qemu/" +
                              url_encode(template_id) + "/clone",
             Json{{"newid", vmid}, {"name", spec.name}, {"full", 0}, {"target", node}});
         wait_task(env, node, task_from(data), 600000);
+        Json update = Json::object();
+        update["name"] = spec.name;
+        update["memory"] = spec.mem_mb;
+        update["cores"] = spec.cpu;
+        if (!spec.iso.empty()) update["ide2"] = spec.iso + ",media=cdrom";
         (void)pve_call(env, "PUT", "/nodes/" + url_encode(node) + "/qemu/" + vmid +
-                                       "/config",
-                       Json{{"memory", spec.mem_mb}, {"cores", spec.cpu},
-                            {"name", spec.name}});
+                                       "/config", update);
       } else {
         const std::string storage =
             spec.extra.value("storage", config.storage);
@@ -632,7 +816,10 @@ class PveBackend final : public Backend {
         params["sockets"] = 1;
         params["ostype"] = ostype;
         params["scsihw"] = "virtio-scsi-pci";
-        params["scsi0"] = storage + ":" + std::to_string(spec.disk_gb);
+        params["scsi0"] =
+            import_from.empty()
+                ? storage + ":" + std::to_string(spec.disk_gb)
+                : storage + ":0,import-from=" + import_from;
         if (spec.net != "none") {
           params["net0"] = "virtio,bridge=" + bridge;
         }
@@ -656,6 +843,8 @@ class PveBackend final : public Backend {
       record["net"] = spec.net == "none" ? "none" : "nat";
       record["iso"] = spec.iso;
       record["ostype"] = spec.extra.value("ostype", std::string("l26"));
+      if (!template_id.empty()) record["template_vmid"] = template_id;
+      if (!import_from.empty()) record["import_from"] = import_from;
       record["preset_id"] = spec.preset_id;
       record["created_at"] = text::now_iso8601();
       save_record(env, ref, record);
@@ -826,11 +1015,106 @@ class PveBackend final : public Backend {
     save_record(env, ref, record);
   }
 
+  // -- snapshots ----------------------------------------------------------
+  // PVE qemu snapshot API: GET/POST /snapshot, POST /snapshot/<name>/rollback
+  // and DELETE /snapshot/<name>. Asynchronous operations return a UPID, which
+  // wait_task follows exactly like start/stop/resize.
+  SnapshotInfo snapshot_create(const BackendEnv& env, const std::string& ref,
+                               const std::string& name,
+                               const std::string& description) override {
+    require_valid_snapshot_name(name);
+    Json record = load_record(env, ref);
+    const std::string node = record.value("node", std::string());
+    const std::string vmid = record.value("vmid", std::string());
+    const std::string current = vm_state(env, node, vmid);
+    const std::vector<SnapshotInfo> existing = list_pve_snapshots(env, record);
+    if (find_snapshot(existing, name) != nullptr) {
+      fail(ErrorCode::AlreadyExists, "Snapshot already exists: " + name,
+           {{"name", name}, {"ref", ref}, {"vmid", vmid}});
+    }
+    Json params = Json::object();
+    params["snapname"] = name;
+    if (!description.empty()) params["description"] = description;
+    params["vmstate"] = (current == "running" || current == "paused") ? 1 : 0;
+    const Json data = pve_call(env, "POST", snapshot_path(record), params);
+    wait_task(env, node, task_from(data), 300000);
+
+    Json metadata =
+        record.contains("snapshots") && record["snapshots"].is_object()
+            ? record["snapshots"]
+            : Json::object();
+    const std::string created_at = text::now_iso8601();
+    metadata[name] = Json{{"description", description},
+                          {"created_at", created_at},
+                          {"state", current}};
+    record["snapshots"] = metadata;
+    save_record(env, ref, record);
+
+    SnapshotInfo info;
+    info.name = name;
+    info.description = description;
+    info.created_at = created_at;
+    info.state = current;
+    info.extra["vmid"] = vmid;
+    return info;
+  }
+
+  std::vector<SnapshotInfo> snapshot_list(const BackendEnv& env,
+                                          const std::string& ref) override {
+    const Json record = load_record(env, ref);
+    return list_pve_snapshots(env, record);
+  }
+
+  SnapshotInfo snapshot_restore(const BackendEnv& env, const std::string& ref,
+                                const std::string& name) override {
+    require_valid_snapshot_name(name);
+    const Json record = load_record(env, ref);
+    const std::string node = record.value("node", std::string());
+    const std::string vmid = record.value("vmid", std::string());
+    const std::vector<SnapshotInfo> snapshots = list_pve_snapshots(env, record);
+    const SnapshotInfo* found = find_snapshot(snapshots, name);
+    if (found == nullptr) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}, {"vmid", vmid}});
+    }
+    const SnapshotInfo info = *found;
+    const Json data = pve_call(env, "POST",
+                               snapshot_path(record) + "/" + url_encode(name) + "/rollback",
+                               Json::object());
+    wait_task(env, node, task_from(data), 300000);
+    (void)state(env, ref);
+    return info;
+  }
+
+  void snapshot_delete(const BackendEnv& env, const std::string& ref,
+                       const std::string& name) override {
+    require_valid_snapshot_name(name);
+    Json record = load_record(env, ref);
+    const std::string node = record.value("node", std::string());
+    const std::string vmid = record.value("vmid", std::string());
+    const std::vector<SnapshotInfo> snapshots = list_pve_snapshots(env, record);
+    if (find_snapshot(snapshots, name) == nullptr) {
+      fail(ErrorCode::NotFound, "Snapshot not found: " + name,
+           {{"name", name}, {"ref", ref}, {"vmid", vmid}});
+    }
+    const Json data = pve_call(env, "DELETE",
+                               snapshot_path(record) + "/" + url_encode(name),
+                               Json::object());
+    wait_task(env, node, task_from(data), 300000);
+    if (record.contains("snapshots") && record["snapshots"].is_object() &&
+        record["snapshots"].contains(name)) {
+      record["snapshots"].erase(name);
+      save_record(env, ref, record);
+    }
+  }
+
   std::string create_child_disk(const BackendEnv& env, const std::string&,
                                 const std::string&) override {
     (void)env;
     fail(ErrorCode::BackendUnsupported,
-         "PVE uses storage-native linked clones, not local preset image files",
+         "PVE does not attach or upload local preset image files; import the image "
+         "into PVE storage first, then use --extra template=<template vmid> for a "
+         "linked clone or --extra import_from=<pve volume or node path>",
          {{"backend", id()}});
   }
 
@@ -892,10 +1176,43 @@ class PveBackend final : public Backend {
     out["url"] = base + "/?console=kvm&novnc=1&vmid=" + url_encode(vmid) +
                  "&node=" + url_encode(node) + "&resize=off";
     out["one_time_credential"] = Json(nullptr);
+    out["vncticket"] = Json(nullptr);
+    out["port"] = Json(nullptr);
+    out["password"] = Json(nullptr);
+    out["websocket_url"] = Json(nullptr);
     out["expires_at"] = Json(nullptr);
     out["running"] = running;
-    out["note"] = "Open the Proxmox VE web UI URL and sign in; the kernel itself "
-                  "uses the configured API token.";
+    if (running) {
+      const Json proxy = pve_call(
+          env, "POST", "/nodes/" + url_encode(node) + "/qemu/" + vmid + "/vncproxy",
+          Json{{"websocket", 1}});
+      const std::string ticket = proxy.value("ticket", std::string());
+      const int port = proxy.value("port", 0);
+      if (ticket.empty() || port < 1 || port > 65535) {
+        fail(ErrorCode::BackendError, "PVE did not return a VNC proxy ticket/port",
+             {{"node", node}, {"vmid", vmid}});
+      }
+      out["one_time_credential"] = ticket;
+      out["vncticket"] = ticket;
+      out["port"] = port;
+      if (proxy.contains("password") && proxy["password"].is_string() &&
+          !proxy["password"].get<std::string>().empty()) {
+        out["password"] = proxy["password"];
+      }
+      out["websocket_url"] = vncwebsocket_url(config, ticket, node, vmid, port);
+    }
+    out["note"] =
+        "Open url in a browser after signing in to the Proxmox VE web UI; the API "
+        "token is not a browser cookie. websocket_url is the PVE API vncwebsocket "
+        "endpoint carrying the short-lived vncproxy ticket (vncticket) and port; a "
+        "browser/noVNC WebSocket still needs an authenticated PVE web session and the "
+        "ticket is not a replacement for login. Treat one_time_credential, vncticket "
+        "and password as sensitive; expires_at is not reported by PVE (null).";
+    if (!running) {
+      out["note"] = out["note"].get<std::string>() +
+                    " No vncproxy ticket/websocket_url was requested because the VM "
+                    "is not running or its state could not be read.";
+    }
     return out;
   }
 };

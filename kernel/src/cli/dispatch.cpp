@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "core/backends.hpp"
+#include "agent/client.hpp"
 #include "core/context.hpp"
 #include "core/elevation.hpp"
 #include "core/i18n.hpp"
@@ -97,7 +98,6 @@ std::string meta_or(const Context& ctx, const char* key, const std::string& fall
   return ctx.store->meta_get(key, fallback);
 }
 
-[[noreturn]] void not_implemented(const std::string& op, const std::string& milestone);
 
 // ---------------------------------------------------------------------------
 // Small IO helpers
@@ -241,7 +241,13 @@ Json vm_view(Context& ctx, const VmRecord& vm, bool include_capabilities) {
   Json out = vm_record_to_json(vm);
   if (include_capabilities) {
     if (const Backend* backend = ctx.registry->find(vm.backend); backend != nullptr) {
-      out["backend_capabilities"] = capabilities_to_json(backend->capabilities());
+      Json caps = capabilities_to_json(backend->capabilities());
+      if (agent_client::resolve(*ctx.store, ctx.paths, vm).has_value()) {
+        caps["screenshot"] = "full";
+        caps["input"] = "full";
+        caps["guest_agent"] = true;
+      }
+      out["backend_capabilities"] = std::move(caps);
     }
   }
   return out;
@@ -430,6 +436,18 @@ Json cmd_setup(Context& ctx, const Args& args) {
   }
   if (args.has("insecure") || args.flag("insecure")) {
     ctx.store->meta_set(backend_id + ".insecure", args.flag("insecure") ? "1" : "0");
+  }
+  if (const auto agent = args.maybe("guest-agent"); agent && !agent->empty()) {
+    ctx.store->meta_set("guest_agent.endpoint", *agent);
+  }
+  if (const auto agent_token = args.maybe("guest-agent-token");
+      agent_token && !agent_token->empty()) {
+    std::string credential_error;
+    if (!credentials::save(ctx.paths, "guest_agent.token", *agent_token,
+                           &credential_error)) {
+      fail(ErrorCode::Internal, "Cannot store the guest agent token: " + credential_error,
+           {{"key", "guest_agent.token"}});
+    }
   }
 
   bool sandbox_only = args.flag("sandbox-only");
@@ -899,6 +917,177 @@ Json cmd_vm_state(Context& ctx, const Args& args) {
 }
 
 // ---------------------------------------------------------------------------
+// Commands: VM snapshots
+// ---------------------------------------------------------------------------
+
+struct SnapshotTarget {
+  VmRecord vm;
+  Backend* backend = nullptr;
+  PrivilegeLevel required = PrivilegeLevel::None;
+};
+
+SnapshotTarget snapshot_target(Context& ctx, const Args& args) {
+  const std::string id = require_option(args, "id");
+  VmRecord vm = load_vm(ctx, id, "snapshot");
+  Backend* backend = ctx.registry->find(vm.backend);
+  if (backend == nullptr) {
+    fail(ErrorCode::BackendUnsupported,
+         "VM references an unknown backend: " + vm.backend,
+         {{"vm_id", vm.id}, {"backend", vm.backend}, {"capability", "snapshot"}});
+  }
+  if (!backend->implemented()) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' is not implemented yet (planned milestone M7)",
+         {{"vm_id", vm.id}, {"backend", backend->id()}, {"capability", "snapshot"}});
+  }
+  if (!backend->capabilities().snapshot) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' does not support VM snapshots",
+         {{"vm_id", vm.id},
+          {"backend", backend->id()},
+          {"capability", "snapshot"}});
+  }
+  gate_privilege(ctx, backend, "snapshot");
+  SnapshotTarget target;
+  target.vm = std::move(vm);
+  target.backend = backend;
+  target.required = backend->required_privilege("snapshot");
+  return target;
+}
+
+std::string default_snapshot_name() {
+  std::string digits;
+  for (const char c : text::now_iso8601()) {
+    if (c >= '0' && c <= '9') digits.push_back(c);
+  }
+  if (digits.size() > 14) digits.resize(14);
+  if (digits.size() < 14) return "snap-" + text::new_id(8);
+  return "snap-" + digits + "-" + text::new_id(4);
+}
+
+Json cmd_vm_snapshot_create(Context& ctx, const Args& args) {
+  SnapshotTarget target = snapshot_target(ctx, args);
+  ensure_not_expired(target.vm);
+  std::string name = args.get("name");
+  if (name.empty()) {
+    if (args.has("name")) require_valid_snapshot_name(name);
+    name = default_snapshot_name();
+  }
+  require_valid_snapshot_name(name);
+  const std::string description = args.get("description");
+
+  Json audit_args = Json::object();
+  audit_args["backend"] = target.backend->id();
+  audit_args["name"] = name;
+  audit_args["description"] = description;
+  Operation operation(ctx, "vm.snapshot.create", target.vm.id, args.get("purpose"),
+                      audit_args);
+  const Json privileges = privilege_snapshot(ctx.token, target.required);
+  SnapshotInfo info;
+  try {
+    info = target.backend->snapshot_create(ctx.env(), target.vm.backend_ref, name,
+                                           description);
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  Json result = snapshot_to_json(info);
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["operation"] = "vm.snapshot.create";
+  operation.success(result, privileges);
+  return result;
+}
+
+Json cmd_vm_snapshot_list(Context& ctx, const Args& args) {
+  SnapshotTarget target = snapshot_target(ctx, args);
+  Operation operation(ctx, "vm.snapshot.list", target.vm.id, args.get("purpose"),
+                      Json{{"backend", target.backend->id()}});
+  const Json privileges = privilege_snapshot(ctx.token, target.required);
+  std::vector<SnapshotInfo> snapshots;
+  try {
+    snapshots = target.backend->snapshot_list(ctx.env(), target.vm.backend_ref);
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  Json entries = Json::array();
+  for (const auto& snapshot : snapshots) entries.push_back(snapshot_to_json(snapshot));
+  Json result = Json::object();
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["snapshots"] = std::move(entries);
+  result["total"] = static_cast<int>(result["snapshots"].size());
+  operation.success(result, privileges);
+  return result;
+}
+
+Json cmd_vm_snapshot_restore(Context& ctx, const Args& args) {
+  SnapshotTarget target = snapshot_target(ctx, args);
+  ensure_not_expired(target.vm);
+  const std::string name = require_option(args, "name");
+  require_valid_snapshot_name(name);
+
+  Json audit_args = Json::object();
+  audit_args["backend"] = target.backend->id();
+  audit_args["name"] = name;
+  Operation operation(ctx, "vm.snapshot.restore", target.vm.id, args.get("purpose"),
+                      audit_args);
+  const Json privileges = privilege_snapshot(ctx.token, target.required);
+  SnapshotInfo info;
+  std::string live_state = target.vm.state;
+  try {
+    info = target.backend->snapshot_restore(ctx.env(), target.vm.backend_ref, name);
+    const VmRuntimeState runtime = target.backend->state(ctx.env(), target.vm.backend_ref);
+    live_state = runtime.state;
+    ctx.store->vm_set_state(target.vm.id, live_state, args.get("purpose"));
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  const Json snapshot_json = snapshot_to_json(info);
+  Json result = snapshot_json;
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["name"] = info.name;
+  result["restored"] = true;
+  result["state"] = live_state;
+  result["snapshot"] = snapshot_json;
+  operation.success(result, privileges);
+  return result;
+}
+
+Json cmd_vm_snapshot_delete(Context& ctx, const Args& args) {
+  SnapshotTarget target = snapshot_target(ctx, args);
+  const std::string name = require_option(args, "name");
+  require_valid_snapshot_name(name);
+
+  Json audit_args = Json::object();
+  audit_args["backend"] = target.backend->id();
+  audit_args["name"] = name;
+  Operation operation(ctx, "vm.snapshot.delete", target.vm.id, args.get("purpose"),
+                      audit_args);
+  const Json privileges = privilege_snapshot(ctx.token, target.required);
+  try {
+    target.backend->snapshot_delete(ctx.env(), target.vm.backend_ref, name);
+  } catch (const Error& error) {
+    operation.failure(error, privileges);
+    throw;
+  }
+
+  Json result = Json::object();
+  result["vm_id"] = target.vm.id;
+  result["backend"] = target.backend->id();
+  result["name"] = name;
+  result["deleted"] = true;
+  operation.success(result, privileges);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // Commands: presets
 // ---------------------------------------------------------------------------
 
@@ -1152,7 +1341,8 @@ ScreenTarget resolve_screen_target(Context& ctx, const Args& args, const char* o
          "Backend '" + backend->id() + "' is not implemented yet (planned milestone M7)",
          {{"backend", backend->id()}, {"vm_id", target.vm.id}, {"milestone", "M7"}});
   }
-  if (!backend->supports_screen()) {
+  if (!backend->supports_screen() &&
+      !agent_client::resolve(*ctx.store, ctx.paths, target.vm).has_value()) {
     fail(ErrorCode::BackendUnsupported,
          "Backend '" + backend->id() + "' does not provide screen capture or input injection",
          {{"backend", backend->id()},
@@ -1211,9 +1401,12 @@ Json cmd_screen_capture(Context& ctx, const Args& args) {
   Operation operation(ctx, "screen.capture", target.vm.id, args.get("purpose"),
                       audit_args);
 
+  const auto agent = agent_client::resolve(*ctx.store, ctx.paths, target.vm);
   rfb::ScreenFrame frame;
   try {
-    frame = target.backend->screenshot(ctx.env(), target.vm.backend_ref);
+    frame = agent.has_value()
+                ? agent_client::screenshot(*agent)
+                : target.backend->screenshot(ctx.env(), target.vm.backend_ref);
   } catch (const Error& error) {
     operation.failure(error, privileges);
     throw;
@@ -1261,9 +1454,12 @@ Json cmd_screen_stream(Context& ctx, const Args& args) {
   Json written = Json::array();
   int width = 0;
   int height = 0;
+  const auto agent = agent_client::resolve(*ctx.store, ctx.paths, target.vm);
   for (int index = 0; index < frames; ++index) {
     const rfb::ScreenFrame frame =
-        target.backend->screenshot(ctx.env(), target.vm.backend_ref);
+        agent.has_value()
+            ? agent_client::screenshot(*agent)
+            : target.backend->screenshot(ctx.env(), target.vm.backend_ref);
     width = frame.width;
     height = frame.height;
     const auto frame_path =
@@ -1289,8 +1485,8 @@ Json cmd_screen_stream(Context& ctx, const Args& args) {
   out["width"] = width;
   out["height"] = height;
   out["note"] =
-      "File frames for now; the DSH plugin streams the same frames over a "
-      "WebSocket in milestone M5.";
+      "Writes PNG frames to files; the DSH plugin pushes live frames over its "
+      "/vm-bridge/screenshot/stream WebSocket.";
   return out;
 }
 
@@ -1407,9 +1603,14 @@ Json cmd_input_send(Context& ctx, const Args& args) {
   for (const auto& event : events) audit_args["events"].push_back(input_event_to_json(event));
 
   Operation operation(ctx, "input.send", target.vm.id, args.get("purpose"), audit_args);
+  const auto agent = agent_client::resolve(*ctx.store, ctx.paths, target.vm);
   try {
     for (const auto& event : events) {
-      target.backend->send_input(ctx.env(), target.vm.backend_ref, event);
+      if (agent.has_value()) {
+        agent_client::send_input(*agent, event);
+      } else {
+        target.backend->send_input(ctx.env(), target.vm.backend_ref, event);
+      }
     }
   } catch (const Error& error) {
     operation.failure(error, privileges);
@@ -1590,12 +1791,16 @@ Json cmd_janitor(Context& ctx, const Args& args) {
 // ---------------------------------------------------------------------------
 
 Json cmd_privilege_elevate(Context& ctx, const Args& args) {
-  const std::string mode = args.get("mode", "uac-self");
+  const std::string requested_mode = args.get("mode", "uac-self");
+  std::string mode = requested_mode;
+  // The DSH Host replays delegate requests through ctx.shell (the execution
+  // privilege selector). A standalone kernel invocation has no harness shell
+  // to borrow, so follow the documented fallback instead of leaving a dead
+  // subcommand: run once under uac-self and say that it fell back.
+  const bool delegate_fallback = mode == "delegate";
+  if (delegate_fallback) mode = "uac-self";
   const std::string ref = require_option(args, "op-ref");
 
-  if (mode == "delegate") {
-    not_implemented("privilege elevate --mode delegate", "M5");
-  }
   if (mode != "uac-self") {
     fail(ErrorCode::InvalidArgument,
          "--mode must be uac-self (single UAC prompt) or delegate (DSH plugin only)",
@@ -1698,6 +1903,7 @@ Json cmd_privilege_elevate(Context& ctx, const Args& args) {
   Json audited = Json::object();
   audited["op_ref"] = ref;
   audited["mode"] = mode;
+  if (delegate_fallback) audited["requested_mode"] = requested_mode;
   audited["op"] = op;
   audited["exit_code"] = run.exit_code;
   ctx.store->audit_add(ctx.session, "", "privilege.elevate", args.get("purpose"), audited,
@@ -1708,6 +1914,13 @@ Json cmd_privilege_elevate(Context& ctx, const Args& args) {
   out["elevated"] = true;
   out["op_ref"] = ref;
   out["mode"] = mode;
+  if (delegate_fallback) {
+    out["requested_mode"] = requested_mode;
+    out["fallback"] = "uac-self";
+    out["note"] =
+        "delegate elevation is replayed by the DSH plugin through its shell; the "
+        "standalone CLI fell back to a single uac-self elevation";
+  }
   out["op"] = op;
   out["result"] = child.value("data", Json::object());
   return out;
@@ -1794,6 +2007,110 @@ Json cmd_privilege_grant_group(Context& ctx, const Args& args) {
 }
 
 // ---------------------------------------------------------------------------
+// Commands: vmbr-agent guest operations (M8)
+// ---------------------------------------------------------------------------
+
+std::optional<agent_client::Config> require_guest_agent(Context& ctx,
+                                                         const VmRecord& vm) {
+  auto config = agent_client::resolve(*ctx.store, ctx.paths, vm);
+  if (!config.has_value()) {
+    fail(ErrorCode::BackendUnavailable,
+         "Guest agent is not configured for this VM. Set `guest_agent.endpoint` "
+         "with setup --guest-agent and store a token with --guest-agent-token, or "
+         "pass `--extra guest_agent=http://host:48231` when creating the VM.",
+         {{"vm_id", vm.id}, {"backend", vm.backend}});
+  }
+  return config;
+}
+
+Json cmd_guest_info(Context& ctx, const Args& args) {
+  const VmRecord vm = load_vm(ctx, require_option(args, "id"), "guest.info");
+  const auto config = require_guest_agent(ctx, vm);
+  Json out = Json::object();
+  out["vm_id"] = vm.id;
+  out["guest_agent"] = true;
+  out["info"] = agent_client::info(*config);
+  ctx.store->audit_add(ctx.session, vm.id, "guest.info", args.get("purpose"),
+                       Json{{"vm_id", vm.id}}, out, Json{{"required", "none"}});
+  return out;
+}
+
+Json cmd_guest_exec(Context& ctx, const Args& args) {
+  const VmRecord vm = load_vm(ctx, require_option(args, "id"), "guest.exec");
+  const auto config = require_guest_agent(ctx, vm);
+  const std::string command = require_option(args, "command");
+  const std::string cwd = args.get("cwd");
+  const int timeout_ms = args.get_int("timeout-ms", 30000);
+  const std::vector<std::string> operands = args.all("arg");
+  Json out = agent_client::exec(*config, command, operands, cwd, timeout_ms);
+  out["vm_id"] = vm.id;
+  out["guest_agent"] = true;
+  Json audit_result = Json::object();
+  audit_result["ok"] = out.value("ok", false);
+  if (out.contains("exit_code")) audit_result["exit_code"] = out["exit_code"];
+  audit_result["timed_out"] = out.value("timed_out", false);
+  ctx.store->audit_add(ctx.session, vm.id, "guest.exec", args.get("purpose"),
+                       Json{{"vm_id", vm.id}, {"command", command}, {"cwd", cwd},
+                            {"timeout_ms", timeout_ms}},
+                       audit_result,
+                       Json{{"required", "none"}});
+  return out;
+}
+
+Json cmd_guest_upload(Context& ctx, const Args& args) {
+  const VmRecord vm = load_vm(ctx, require_option(args, "id"), "guest.upload");
+  const auto config = require_guest_agent(ctx, vm);
+  const std::string local = require_option(args, "file");
+  const std::string target = require_option(args, "to");
+  std::ifstream in(path_from_utf8(local), std::ios::binary);
+  if (!in) {
+    fail(ErrorCode::NotFound, "Cannot open local file for upload",
+         {{"path", local}});
+  }
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  const std::string bytes = buffer.str();
+  Json out = agent_client::upload(*config, target, bytes, args.flag("overwrite"));
+  out["vm_id"] = vm.id;
+  out["guest_agent"] = true;
+  out["local_file"] = local;
+  ctx.store->audit_add(ctx.session, vm.id, "guest.upload", args.get("purpose"),
+                       Json{{"vm_id", vm.id}, {"to", target}, {"local_file", local},
+                            {"bytes", bytes.size()}},
+                       out, Json{{"required", "none"}});
+  return out;
+}
+
+Json cmd_guest_download(Context& ctx, const Args& args) {
+  const VmRecord vm = load_vm(ctx, require_option(args, "id"), "guest.download");
+  const auto config = require_guest_agent(ctx, vm);
+  const std::string source = require_option(args, "from");
+  const std::string local = require_option(args, "out");
+  const std::string bytes = agent_client::download(*config, source);
+  std::ofstream out(path_from_utf8(local), std::ios::binary | std::ios::trunc);
+  if (!out) {
+    fail(ErrorCode::NotFound, "Cannot open the local download destination",
+         {{"path", local}});
+  }
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  if (!out) {
+    fail(ErrorCode::Internal, "Failed to write the downloaded file",
+         {{"path", local}});
+  }
+  Json result = Json::object();
+  result["vm_id"] = vm.id;
+  result["guest_agent"] = true;
+  result["from"] = source;
+  result["path"] = local;
+  result["bytes"] = bytes.size();
+  ctx.store->audit_add(ctx.session, vm.id, "guest.download", args.get("purpose"),
+                       Json{{"vm_id", vm.id}, {"from", source}, {"path", local}},
+                       Json{{"bytes", bytes.size()}}, Json{{"required", "none"}});
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // Help
 // ---------------------------------------------------------------------------
 
@@ -1810,10 +2127,20 @@ std::string builtin_help() {
       "  backend list|status|test     Inspect backends and their capabilities\n"
       "  privilege status             Show token level and required privileges per backend\n"
       "  vm create|list|get|start|stop|shutdown|pause|resume|delete|configure|state\n"
+      "  vm snapshot create <id> [--name <name>] [--description <text>]\n"
+      "  vm snapshot list <id>\n"
+      "  vm snapshot restore <id> --name <name>\n"
+      "  vm snapshot delete <id> --name <name>\n"
+      "                               (snapshot id may also be passed as --id;\n"
+      "                                names: 2-40 chars, letter first, letters/digits/_/-)\n"
       "  preset list|get|register|import|remove\n"
       "  auth list|grant|revoke|requests\n"
       "  audit list                   Read the operation audit trail\n"
       "  janitor [--daemon]           Destroy expired sandboxes\n"
+      "  guest info|exec|upload|download <id>\n"
+      "                               Use a configured vmbr-agent in the guest\n"
+      "  screen capture|stream        Read the VM framebuffer\n"
+      "  input send                   Inject pointer, click, wheel, text, key or combo\n"
       "  mcp                          Serve the MCP protocol on stdin/stdout\n"
       "\n"
       "Global options:\n"
@@ -1823,7 +2150,8 @@ std::string builtin_help() {
       "  --purpose <text>   Short human description recorded in the audit trail\n"
       "  --pretty           Pretty-print JSON output\n"
       "\n"
-      "Every command prints one JSON envelope: {ok, data} or {ok:false, error:{code,...}}.");
+      "Every command prints one JSON envelope: {ok, data} or {ok:false, error:{code,...}}.\n"
+      "Snapshots: mock, qemu, vmware, virtualbox, pve and hyperv; windows-sandbox does not support them.");
   return usage;
 }
 
@@ -1833,16 +2161,6 @@ Json cmd_help(const Args& args) {
   out["usage"] = builtin_help();
   out["version"] = VMBRIDGE_VERSION;
   return out;
-}
-
-// ---------------------------------------------------------------------------
-// Not-yet-implemented surfaces (each milestone flips one group).
-// ---------------------------------------------------------------------------
-
-[[noreturn]] void not_implemented(const std::string& op, const std::string& milestone) {
-  fail(ErrorCode::NotImplemented,
-       "'" + op + "' is not implemented yet (planned milestone " + milestone + ")",
-       {{"op", op}, {"milestone", milestone}});
 }
 
 }  // namespace
@@ -1914,10 +2232,15 @@ Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
   }
 
   // `vm start <id>`: lift one positional id into the uniform option space so
-  // command handlers only ever read options.
+  // command handlers only ever read options. `vm snapshot <action> <id>` has an
+  // extra sub-action before the id, so the id lives at positionals[3].
   Args args = raw_args;
   if (positionals.size() > 2 && !args.has("id")) {
-    args.set_option("id", positionals[2]);
+    if (positionals[0] == "vm" && positionals[1] == "snapshot") {
+      if (positionals.size() > 3) args.set_option("id", positionals[3]);
+    } else {
+      args.set_option("id", positionals[2]);
+    }
   }
 
   const std::string& group = positionals[0];
@@ -1981,7 +2304,21 @@ Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
     if (sub == "delete") return cmd_vm_delete(ctx, args);
     if (sub == "configure") return cmd_vm_configure(ctx, args);
     if (sub == "state") return cmd_vm_state(ctx, args);
-    if (sub == "snapshot") not_implemented("vm snapshot", "M7");
+    if (sub == "snapshot") {
+      if (positionals.size() < 3) {
+        fail(ErrorCode::InvalidArgument,
+             "Missing vm snapshot subcommand (create|list|restore|delete)",
+             {{"group", "vm snapshot"},
+              {"hint", "vmbridge vm snapshot create|list|restore|delete <id> ..."}});
+      }
+      const std::string& action = positionals[2];
+      if (action == "create") return cmd_vm_snapshot_create(ctx, args);
+      if (action == "list") return cmd_vm_snapshot_list(ctx, args);
+      if (action == "restore") return cmd_vm_snapshot_restore(ctx, args);
+      if (action == "delete") return cmd_vm_snapshot_delete(ctx, args);
+      fail(ErrorCode::InvalidArgument, "Unknown vm snapshot subcommand: " + action,
+           {{"verb", action}, {"hint", "create|list|restore|delete"}});
+    }
     fail(ErrorCode::InvalidArgument, "Unknown vm subcommand: " + sub, {{"verb", sub}});
   }
   if (group == "preset") {
@@ -2008,6 +2345,14 @@ Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
   }
   if (group == "janitor") {
     return cmd_janitor(ctx, args);
+  }
+  if (group == "guest") {
+    const std::string& sub = need_verb("guest");
+    if (sub == "info") return cmd_guest_info(ctx, args);
+    if (sub == "exec") return cmd_guest_exec(ctx, args);
+    if (sub == "upload") return cmd_guest_upload(ctx, args);
+    if (sub == "download") return cmd_guest_download(ctx, args);
+    fail(ErrorCode::InvalidArgument, "Unknown guest subcommand: " + sub, {{"verb", sub}});
   }
   if (group == "screen") {
     const std::string& sub = need_verb("screen");

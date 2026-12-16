@@ -10,9 +10,9 @@ design contract.
   carries a mandatory `purpose`, which the UI shows and the audit trail keeps.
 * **`vmBridge` session projection** folding this session's VM tool activity, so
   the sidebar can show what the agent is doing without extra round trips.
-* **`/vm-bridge/*` routes** for the management pages: state, PNG screenshots and
-  UI actions. They require the authenticated browser session; a tool call cannot
-  use them.
+* **`/vm-bridge/*` routes** for the management pages: state, PNG screenshots,
+  UI actions and backend setup. They require the authenticated browser session;
+  a tool call cannot use them.
 * **Sandbox janitor**: a periodic sweep that destroys expired sandboxes even when
   no VM command runs.
 * **`delegate` elevation**: replays a refused command through the harness shell,
@@ -27,8 +27,50 @@ options (for example `{ "guest_os": "windows11-64", "vhv": true }` for VMware,
 `{ "ostype": "Windows11_64" }` for VirtualBox, `{ "gen2": true }` for Hyper-V, or
 `{ "node": "pve1", "storage": "local-lvm" }` for PVE). The row flattens each entry
 to the kernel's `--extra key=value` / `--extra key` flags. Capability differences
-(for example VirtualBox keyboard-only input or Hyper-V without screen capture)
-are reported by the kernel and shown in the backend page rather than hidden.
+(for example VirtualBox keyboard-only input until its VNC extension pack is
+detected, or a Windows Sandbox without screen capture) are reported by the
+kernel and shown in the backend page rather than hidden.
+
+## Backend setup in the UI
+
+The **Backend** tab keeps the read-only capability matrix and backend list, and
+adds a setup wizard. Choose a backend from the list (availability, capabilities
+and the kernel's reason are shown for each), fill the fields the backend needs,
+and save:
+
+* Proxmox VE: `endpoint`, API `token`, `node`, `storage`, `bridge`, `insecure`;
+* Hyper-V: optional `endpoint`;
+* QEMU / VMware / VirtualBox: optional `endpoint`;
+* other backends (for example `mock` or `windows-sandbox`): no remote fields.
+
+Saving posts JSON to the authenticated `POST /vm-bridge/backend/setup` route:
+`{ "backend": "<id>", "endpoint": "...", "token": "...", "node": "...",
+"storage": "...", "bridge": "...", "insecure": false }` (all fields except
+`backend` are optional, and empty fields keep the current setting). The Host
+translates this into `vmbridge setup --backend <id> ...`, rejects malformed
+input before invoking the kernel, and returns `{ "ok": true, "data": ... }` or
+`{ "ok": false, "error": { "code": "...", "message": "..." } }`. On success the
+panel refreshes `/vm-bridge/state`; kernel failures show the kernel's error code
+and message. The token input is password-style, never echoes an existing token,
+is held only in the password DOM input until submit, and is cleared after the
+request. The Host forwards the token to the kernel only through `--token` (the
+kernel stores it in its credential store), strips `command` fields from errors
+and redacts the token from every response; it is never included in page state,
+logs or returned data. The equivalent kernel CLI command
+`vmbridge setup --backend <id>` still works.
+
+## Live preview
+
+The monitor page upgrades to `GET /vm-bridge/screenshot/stream?vm=<id>&session=<owner>`
+with `Upgrade: websocket` for a running, screen-capable VM. The authenticated
+Host route pushes one binary PNG frame per WebSocket message over
+`plugin/screenshot-stream.js` (dependency-free RFC 6455 framing) and keeps the
+existing authenticated `/vm-bridge/screenshot` image route as the fallback while
+connecting or when a stream error is reported. The connection is cookie-gated
+through the same browser-session check as the HTTP routes; the kernel still
+performs the per-VM scope check, privilege gate and capture. `frameCount` is
+deliberately not exposed by the state route, so the stream never widens the
+capability surface.
 
 ## Configuration
 
@@ -57,4 +99,5 @@ VMBRIDGE_KERNEL=<path-to-vmbridge.exe> node --test plugin/test/host.test.mjs
 
 Covers the tool table, the drift check against the kernel's MCP catalog, the
 projection fold, argument translation, a real tool call through the mock backend,
-and the command/route registrations.
+the command/route registrations, and the backend setup route (validation, setup
+command construction, success/error envelopes and token redaction).

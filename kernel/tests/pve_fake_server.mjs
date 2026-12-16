@@ -12,7 +12,20 @@ const port = Number(process.argv[2] ?? 18006)
 const expectedToken = 'PVEAPIToken=root@pam!test=secret'
 const state = {
   nextid: 100,
-  vms: new Map(),
+  vms: new Map([['9000', {
+    vmid: '9000',
+    name: 'pve-template',
+    memory: 1024,
+    cores: 1,
+    status: 'stopped',
+    qmpstatus: 'stopped',
+    scsi0: 'local-lvm:base-9000-disk-0',
+    net0: 'virtio=BC:24:11:00:00:01,bridge=vmbr0',
+    ide2: '',
+    ostype: 'l26',
+    template: 1,
+    snapshots: [],
+  }]]),
   deleted: [],
   requests: [],
 }
@@ -103,6 +116,7 @@ function handleApi(req, res, url, body) {
       net0: form.get('net0') ?? '',
       ide2: form.get('ide2') ?? '',
       ostype: form.get('ostype') ?? '',
+      snapshots: [],
     })
     sendJson(res, 200, { data: upid('pve1', vmid, 'qmcreate') })
     return
@@ -111,7 +125,7 @@ function handleApi(req, res, url, body) {
     const vmid = String(form.get('newid') ?? state.nextid)
     const source = state.vms.get(match[2])
     state.nextid = Math.max(state.nextid, Number(vmid) + 1)
-    state.vms.set(vmid, {
+    const clone = {
       ...(source ?? {
         memory: 512,
         cores: 1,
@@ -123,7 +137,10 @@ function handleApi(req, res, url, body) {
       name: form.get('name') ?? `clone-${vmid}`,
       status: 'stopped',
       qmpstatus: 'stopped',
-    })
+      snapshots: [],
+    }
+    delete clone.template
+    state.vms.set(vmid, clone)
     sendJson(res, 200, { data: upid(match[1], vmid, 'qmclone') })
     return
   }
@@ -142,6 +159,118 @@ function handleApi(req, res, url, body) {
       return
     }
     sendJson(res, 200, { data: current(vm) })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/snapshot$/)) &&
+      req.method === 'GET') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const list = [{
+      name: 'current',
+      description: 'You are here!',
+      parent: vm.snapshots.length > 0 ? vm.snapshots[vm.snapshots.length - 1].name : null,
+      running: vm.status === 'running' ? 1 : 0,
+    }]
+    for (const snapshot of vm.snapshots) {
+      list.push({
+        name: snapshot.name,
+        description: snapshot.description,
+        snaptime: snapshot.snaptime,
+        vmstate: snapshot.vmstate ? 1 : 0,
+        parent: snapshot.parent,
+      })
+    }
+    sendJson(res, 200, { data: list })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/snapshot$/)) &&
+      req.method === 'POST') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const snapname = String(form.get('snapname') ?? '')
+    if (!snapname || snapname === 'current') {
+      sendJson(res, 400, { data: null, errors: { snapname: 'invalid snapshot name' } })
+      return
+    }
+    if (vm.snapshots.some(snapshot => snapshot.name === snapname)) {
+      sendJson(res, 400, { data: null, errors: { snapname: 'snapshot already exists' } })
+      return
+    }
+    vm.snapshots.push({
+      name: snapname,
+      description: form.get('description') ?? '',
+      snaptime: Math.floor(Date.now() / 1000),
+      vmstate: form.get('vmstate') === '1' || form.get('vmstate') === 'true' ? 1 : 0,
+      parent: vm.snapshots.length > 0 ? vm.snapshots[vm.snapshots.length - 1].name : null,
+      status: vm.status,
+      qmpstatus: vm.qmpstatus,
+    })
+    sendJson(res, 200, { data: upid(match[1], match[2], 'qmsnapshot') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/snapshot\/([^/]+)\/rollback$/)) &&
+      req.method === 'POST') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const snapname = decodeURIComponent(match[3])
+    const snapshot = vm.snapshots.find(entry => entry.name === snapname)
+    if (!snapshot) {
+      sendJson(res, 404, { data: null, errors: { snapname: 'snapshot not found' } })
+      return
+    }
+    if (snapshot.vmstate) {
+      vm.status = snapshot.status ?? 'running'
+      vm.qmpstatus = snapshot.qmpstatus ?? 'running'
+    } else {
+      vm.status = 'stopped'
+      vm.qmpstatus = 'stopped'
+    }
+    sendJson(res, 200, { data: upid(match[1], match[2], 'qmrollback') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/snapshot\/([^/]+)$/)) &&
+      req.method === 'DELETE') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const snapname = decodeURIComponent(match[3])
+    const index = vm.snapshots.findIndex(entry => entry.name === snapname)
+    if (index < 0) {
+      sendJson(res, 404, { data: null, errors: { snapname: 'snapshot not found' } })
+      return
+    }
+    vm.snapshots.splice(index, 1)
+    sendJson(res, 200, { data: upid(match[1], match[2], 'qmdelsnapshot') })
+    return
+  }
+  if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/config$/)) && req.method === 'GET') {
+    const vm = state.vms.get(match[2])
+    if (!vm) {
+      sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
+      return
+    }
+    const config = {
+      name: vm.name ?? '',
+      memory: Number(vm.memory ?? 0),
+      cores: Number(vm.cores ?? 0),
+      scsi0: vm.scsi0 ?? '',
+      net0: vm.net0 ?? '',
+      ide2: vm.ide2 ?? '',
+      ostype: vm.ostype ?? '',
+    }
+    if (vm.template) config.template = 1
+    sendJson(res, 200, { data: config })
     return
   }
   if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/config$/)) && req.method === 'PUT') {
@@ -175,7 +304,17 @@ function handleApi(req, res, url, body) {
       sendJson(res, 404, { data: null, errors: { vmid: 'not found' } })
       return
     }
-    sendJson(res, 200, { data: { ticket: `ticket-${match[2]}`, port: 5900 } })
+    sendJson(res, 200, {
+      data: {
+        user: 'root@pam',
+        // Include characters that need URL-encoding in vncwebsocket URLs.
+        ticket: `ticket-${match[2]}:root@pam`,
+        port: 5900,
+        // Real PVE only returns this with generate-password=1; return a fixed
+        // value here so optional pass-through in connect info is exercised.
+        password: 'vnc-fixed-password',
+      },
+    })
     return
   }
   if ((match = path.match(/^\/nodes\/([^/]+)\/qemu\/([^/]+)\/status\/(start|stop|shutdown|suspend|resume)$/)) &&

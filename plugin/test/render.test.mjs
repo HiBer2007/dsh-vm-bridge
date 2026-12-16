@@ -46,6 +46,7 @@ const {
   formatBytes,
   TABS,
   PANEL_ID,
+  dictionaries,
 } = client.__internals
 
 const t = key => key
@@ -228,6 +229,140 @@ test('the backend tab reports capabilities, requirements and the backend list', 
   assert.match(markup, /none/)
   assert.match(markup, /Hyper-V/)
   assert.match(markup, /note\.backend_hint/)
+  assert.match(markup, /setup\.title/)
+  assert.match(markup, /setup\.no_remote_note/)
+  assert.match(markup, /setup\.save/)
+})
+
+test('the backend setup wizard renders PVE fields without echoing a token', () => {
+  const markup = renderToStaticMarkup(
+    React.createElement(BackendTab, {
+      t,
+      onRefresh: () => {},
+      data: {
+        backend: {
+          id: 'pve',
+          display_name: 'Proxmox VE',
+          available: true,
+          implemented: true,
+          capabilities: { create: true, screenshot: 'full', input: 'full', remote_connect: true },
+          required_privilege: { create: 'none', screenshot: 'none' },
+        },
+        token: { level: 'admin' },
+        sandbox_only: false,
+        backends: [
+          {
+            id: 'pve',
+            display_name: 'Proxmox VE',
+            available: true,
+            implemented: true,
+            active: true,
+            modes: ['remote'],
+            reason: '',
+            capabilities: { create: true, screenshot: 'full', input: 'full', remote_connect: true, sandbox_disks: false },
+          },
+          {
+            id: 'hyperv',
+            display_name: 'Hyper-V',
+            available: false,
+            implemented: true,
+            modes: ['local', 'remote'],
+            reason: 'vmms is not running',
+            capabilities: { create: true, screenshot: 'none', input: 'none', remote_connect: true, sandbox_disks: true },
+          },
+        ],
+      },
+    }),
+  )
+  assert.match(markup, /setup\.title/)
+  assert.match(markup, /setup\.pve_note/)
+  assert.match(markup, /setup\.token_hint/)
+  assert.match(markup, /setup\.save/)
+  assert.match(markup, /type="password"/)
+  assert.match(markup, /id="dsvmb-setup-token"/)
+  assert.match(markup, /type="checkbox"/)
+  for (const field of ['endpoint', 'node', 'storage', 'bridge']) {
+    assert.ok(markup.includes(`id="dsvmb-setup-${field}"`), `missing ${field} field`)
+  }
+  assert.match(markup, /vmms is not running/)
+  assert.match(markup, /label\.active/)
+  const tokenTag = markup.match(/<input[^>]*id="dsvmb-setup-token"[^>]*>/)
+  assert.ok(tokenTag, 'token input must render')
+  assert.doesNotMatch(tokenTag[0], /\svalue=/)
+  assert.doesNotMatch(markup, /secret-token/)
+})
+
+test('optional endpoint backends render only their own fields', () => {
+  const dataFor = (id, displayName, modes) => ({
+    backend: {
+      id,
+      display_name: displayName,
+      available: true,
+      implemented: true,
+      capabilities: { create: true, screenshot: 'full', input: 'full' },
+      required_privilege: { create: 'none' },
+    },
+    token: { level: 'admin' },
+    sandbox_only: false,
+    backends: [
+      {
+        id,
+        display_name: displayName,
+        available: true,
+        implemented: true,
+        active: true,
+        modes,
+        reason: '',
+        capabilities: { create: true, screenshot: 'full', input: 'full' },
+      },
+    ],
+  })
+
+  const hyperv = renderToStaticMarkup(
+    React.createElement(BackendTab, { t, data: dataFor('hyperv', 'Hyper-V', ['local', 'remote']) }),
+  )
+  assert.match(hyperv, /setup\.hyperv_note/)
+  assert.match(hyperv, /id="dsvmb-setup-endpoint"/)
+  assert.doesNotMatch(hyperv, /id="dsvmb-setup-token"/)
+  assert.doesNotMatch(hyperv, /type="password"/)
+
+  const qemu = renderToStaticMarkup(
+    React.createElement(BackendTab, { t, data: dataFor('qemu', 'QEMU (VNC)', ['local']) }),
+  )
+  assert.match(qemu, /setup\.local_note/)
+  assert.match(qemu, /id="dsvmb-setup-endpoint"/)
+  assert.doesNotMatch(qemu, /type="password"/)
+
+  const mock = renderToStaticMarkup(
+    React.createElement(BackendTab, { t, data: dataFor('mock', 'Mock', ['local']) }),
+  )
+  assert.match(mock, /setup\.no_remote_note/)
+  assert.doesNotMatch(mock, /id="dsvmb-setup-endpoint"/)
+})
+
+test('client zh and en dictionaries keep the same keys', () => {
+  assert.deepEqual(Object.keys(dictionaries.zh).sort(), Object.keys(dictionaries.en).sort())
+  for (const dictionary of [dictionaries.zh, dictionaries.en]) {
+    assert.match(dictionary['note.backend_hint'], /vmbridge setup --backend/)
+    for (const key of [
+      'setup.title',
+      'setup.select',
+      'setup.fields',
+      'setup.endpoint',
+      'setup.token',
+      'setup.token_hint',
+      'setup.node',
+      'setup.storage',
+      'setup.bridge',
+      'setup.insecure',
+      'setup.save',
+      'setup.saved',
+      'setup.failed',
+    ]) {
+      assert.equal(typeof dictionary[key], 'string', `${key} must exist`)
+      assert.ok(dictionary[key].length > 0)
+    }
+  }
 })
 
 test('the grants and audit tabs render rows and empty states', () => {

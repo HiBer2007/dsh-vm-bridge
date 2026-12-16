@@ -2,8 +2,9 @@
 //
 // One left-sidebar entry ("Virtual machines") and the main panel it opens. The
 // panel is read-mostly: it renders the Host route `/vm-bridge/state` (which is
-// cookie-gated) and posts UI actions to `/vm-bridge/action`. Every VM operation
-// still runs in the kernel; this half never talks to a hypervisor.
+// cookie-gated), posts UI actions to `/vm-bridge/action` and backend setup to
+// `/vm-bridge/backend/setup`. Every VM operation still runs in the kernel; this
+// half never talks to a hypervisor.
 //
 // Tabs: monitor, vm list, preset disks, backend, grants, audit.
 
@@ -62,6 +63,14 @@ window.__ModuleLoader__.load({
       'label.time': '时间',
       'label.capability': '能力',
       'label.required': '所需权限',
+      'label.id': 'ID',
+      'label.name': '名称',
+      'label.available': '可用',
+      'label.implemented': '已实现',
+      'label.modes': '模式',
+      'label.reason': '原因',
+      'label.active': '当前',
+      'label.capability_summary': '能力',
       'empty.vms': '这个工作区还没有虚拟机。让代理创建一台，或在会话里调用 `vm_create`。',
       'empty.presets': '还没有登记预设磁盘。用 `vmbridge preset import` 登记第一块只读镜像。',
       'empty.grants': '没有跨会话授权。',
@@ -70,8 +79,35 @@ window.__ModuleLoader__.load({
       'note.screenshot_unavailable': '该后端暂不支持画面',
       'error.title': '读取失败',
       'loading': '正在读取…',
-      'note.backend_hint': '切换后端请在内核侧执行 `vmbridge setup --backend <id>`；此页只读展示当前状态。',
+      'note.backend_hint': '在此页选择后端并填写连接设置，保存会调用内核的 setup 并刷新状态；仍可在内核侧执行 `vmbridge setup --backend <id>`。',
       'note.grants_hint': '会话之间默认互不可见；授权只能由属主会话执行 `vmbridge auth grant` 或在此页确认。',
+      'setup.title': '后端设置向导',
+      'setup.select': '选择后端',
+      'setup.fields': '连接设置',
+      'setup.endpoint': 'Endpoint',
+      'setup.placeholder_endpoint': 'https://pve.example:8006',
+      'setup.placeholder_remote_endpoint': 'host 或 https://host:port',
+      'setup.token': 'API token',
+      'setup.placeholder_token': 'user@realm!tokenid=secret',
+      'setup.token_hint': '密码输入框不会回显已有 token；token 只提交到受鉴权的 Host 路由，不写入页面 state 或日志，提交后立即清空输入。留空可保持已有 token。',
+      'setup.node': '节点（node）',
+      'setup.placeholder_node': 'pve1',
+      'setup.storage': '存储（storage）',
+      'setup.placeholder_storage': 'local-lvm',
+      'setup.bridge': '网桥（bridge）',
+      'setup.placeholder_bridge': 'vmbr0',
+      'setup.insecure': '跳过 TLS 证书校验（insecure）',
+      'setup.optional': '可选，留空保持已有设置或内核默认值',
+      'setup.pve_note': 'Proxmox VE 需要远程 endpoint 与 API token；node、storage、bridge 可选。',
+      'setup.hyperv_note': 'Hyper-V 可填写远程 endpoint；留空使用本地 Hyper-V 设置。',
+      'setup.local_note': 'QEMU / VMware / VirtualBox 通常使用本地配置；endpoint 可选，留空即可。',
+      'setup.no_remote_note': '此后端不需要远程连接设置；选择并保存即可切换。',
+      'setup.save': '保存并切换',
+      'setup.saving': '正在保存…',
+      'setup.saved': '已保存，后端状态已刷新',
+      'setup.warnings': '内核提示',
+      'setup.failed': '保存失败',
+      'setup.need_backend': '请先选择后端',
     }
 
     const en = {
@@ -116,6 +152,14 @@ window.__ModuleLoader__.load({
       'label.time': 'Time',
       'label.capability': 'Capability',
       'label.required': 'Required',
+      'label.id': 'ID',
+      'label.name': 'Name',
+      'label.available': 'Available',
+      'label.implemented': 'Implemented',
+      'label.modes': 'Modes',
+      'label.reason': 'Reason',
+      'label.active': 'Current',
+      'label.capability_summary': 'Capabilities',
       'empty.vms': 'No virtual machines in this workspace yet. Ask the agent to create one, or call `vm_create`.',
       'empty.presets': 'No preset disks registered. Use `vmbridge preset import` for the first read-only image.',
       'empty.grants': 'No cross-session grants.',
@@ -124,8 +168,35 @@ window.__ModuleLoader__.load({
       'note.screenshot_unavailable': 'This backend cannot provide a screen yet',
       'error.title': 'Could not read state',
       'loading': 'Loading…',
-      'note.backend_hint': 'Switch backends in the kernel with `vmbridge setup --backend <id>`; this page only reports the current state.',
+      'note.backend_hint': 'Choose a backend and fill in its connection settings here; saving runs the kernel setup and refreshes the state. You can still run `vmbridge setup --backend <id>` in the kernel.',
       'note.grants_hint': 'Sessions cannot see each other by default. Only the owning session can grant access, via `vmbridge auth grant` or this page.',
+      'setup.title': 'Backend setup wizard',
+      'setup.select': 'Choose a backend',
+      'setup.fields': 'Connection settings',
+      'setup.endpoint': 'Endpoint',
+      'setup.placeholder_endpoint': 'https://pve.example:8006',
+      'setup.placeholder_remote_endpoint': 'host or https://host:port',
+      'setup.token': 'API token',
+      'setup.placeholder_token': 'user@realm!tokenid=secret',
+      'setup.token_hint': 'The password input never echoes an existing token. The token goes only to the authenticated Host route, never into page state or logs, and the input is cleared immediately after submit. Leave it blank to keep the current token.',
+      'setup.node': 'Node',
+      'setup.placeholder_node': 'pve1',
+      'setup.storage': 'Storage',
+      'setup.placeholder_storage': 'local-lvm',
+      'setup.bridge': 'Bridge',
+      'setup.placeholder_bridge': 'vmbr0',
+      'setup.insecure': 'Skip TLS certificate verification (insecure)',
+      'setup.optional': 'Optional; leave blank to keep the current setting or kernel default',
+      'setup.pve_note': 'Proxmox VE needs a remote endpoint and API token; node, storage and bridge are optional.',
+      'setup.hyperv_note': 'Hyper-V accepts an optional remote endpoint; leave blank for local Hyper-V.',
+      'setup.local_note': 'QEMU / VMware / VirtualBox normally use local settings; endpoint is optional.',
+      'setup.no_remote_note': 'This backend needs no remote connection settings; select it and save to switch.',
+      'setup.save': 'Save and switch',
+      'setup.saving': 'Saving…',
+      'setup.saved': 'Saved; backend state refreshed',
+      'setup.warnings': 'Kernel warnings',
+      'setup.failed': 'Save failed',
+      'setup.need_backend': 'Choose a backend first',
     }
 
     // ------------------------------------------------------------- artwork
@@ -203,6 +274,25 @@ window.__ModuleLoader__.load({
 .dsvmb_kv dd{margin:0;overflow-wrap:anywhere}
 .dsvmb_caps{display:flex;flex-wrap:wrap;gap:6px}
 .dsvmb_sectionTitle{margin:18px 0 8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.dsvmb_wizard{margin:14px 0 0;padding:12px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.dsvmb_backendList{display:grid;gap:8px}
+.dsvmb_backendOption{display:flex;gap:10px;align-items:flex-start;padding:9px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-2);cursor:pointer}
+.dsvmb_backendOption[data-selected=true]{border-color:var(--dsw-alias-brand-primary);box-shadow:inset 0 0 0 1px var(--dsw-alias-brand-primary)}
+.dsvmb_backendOption input{margin:3px 0 0}
+.dsvmb_backendInfo{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.dsvmb_backendLine{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px;line-height:18px}
+.dsvmb_backendReason{font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow-wrap:anywhere}
+.dsvmb_form{display:grid;gap:10px;margin-top:10px}
+.dsvmb_field{display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:18px}
+.dsvmb_field label{font-weight:500}
+.dsvmb_field input[type=text],.dsvmb_field input[type=password],.dsvmb_field input:not([type]){appearance:none;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);padding:6px 8px;font:inherit;font-size:12px;line-height:18px;min-width:0}
+.dsvmb_field input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dsvmb_check{display:flex;align-items:center;gap:8px;font-size:12px;line-height:18px}
+.dsvmb_check input{margin:0}
+.dsvmb_hint{font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow-wrap:anywhere}
+.dsvmb_success{margin:0 0 12px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.dsvmb_success ul{margin:6px 0 0;padding-left:18px}
+.dsvmb_wizardActions{display:flex;gap:8px;align-items:center;margin-top:12px}
 @media (prefers-reduced-motion:reduce){.dsvmb_tab{transition:none}}
 `
 
@@ -241,11 +331,117 @@ window.__ModuleLoader__.load({
       return body.data
     }
 
+    async function postBackendSetup(payload) {
+      const response = await fetch('/vm-bridge/backend/setup', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = await response.json().catch(() => undefined)
+      if (body === undefined) throw new Error(`backend setup route returned ${response.status}`)
+      if (body.ok !== true) {
+        const code = typeof body.error?.code === 'string' ? body.error.code : ''
+        const message = typeof body.error?.message === 'string' ? body.error.message : ''
+        const detail = [code, message].filter(part => part !== '').join(': ')
+        const failure = new Error(detail || `backend setup failed (${response.status})`)
+        failure.code = code
+        failure.status = response.status
+        throw failure
+      }
+      return body.data
+    }
+
     function screenshotUrl(vm, nonce) {
       const owner = encodeURIComponent(vm.owner_session ?? '')
       return `/vm-bridge/screenshot?vm=${encodeURIComponent(vm.id)}&session=${owner}&t=${nonce}`
     }
 
+    function screenshotStreamUrl(vm) {
+      const owner = encodeURIComponent(vm.owner_session ?? '')
+      const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:'
+      const host = typeof window !== 'undefined' && window.location ? window.location.host : ''
+      return `${secure ? 'wss' : 'ws'}://${host}/vm-bridge/screenshot/stream`
+        + `?vm=${encodeURIComponent(vm.id)}&session=${owner}`
+    }
+
+    // Pushes live PNG frames while the VM is running. Until the first frame (or
+    // when WebSocket is unavailable) the component falls back to the existing
+    // authenticated single-image route.
+    function useScreenshotStream(vm, enabled) {
+      const [frameUrl, setFrameUrl] = useState(null)
+      useEffect(() => {
+        setFrameUrl(null)
+        if (!enabled) return undefined
+        if (typeof window === 'undefined' || typeof WebSocket === 'undefined'
+            || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+          return undefined
+        }
+        let stopped = false
+        let socket
+        let retryTimer
+        let objectUrl = null
+        let failures = 0
+        let fatal = false
+        const clearObjectUrl = () => {
+          if (objectUrl !== null) {
+            try { URL.revokeObjectURL(objectUrl) } catch { /* already revoked */ }
+            objectUrl = null
+          }
+        }
+        const reconnect = () => {
+          if (stopped || fatal) return
+          failures = Math.min(failures + 1, 6)
+          retryTimer = window.setTimeout(connect, Math.min(5000, 500 * failures))
+        }
+        const connect = () => {
+          if (stopped) return
+          try {
+            socket = new WebSocket(screenshotStreamUrl(vm))
+          } catch {
+            reconnect()
+            return
+          }
+          socket.binaryType = 'blob'
+          socket.onmessage = event => {
+            if (stopped) return
+            if (typeof event.data === 'string') {
+              try {
+                const message = JSON.parse(event.data)
+                if (message?.ok === false) {
+                  fatal = true
+                  try { socket.close() } catch { /* already closed */ }
+                }
+              } catch { /* not our control message */ }
+              return
+            }
+            failures = 0
+            const next = URL.createObjectURL(event.data)
+            clearObjectUrl()
+            objectUrl = next
+            setFrameUrl(next)
+          }
+          socket.onerror = () => {}
+          socket.onclose = () => {
+            socket = undefined
+            reconnect()
+          }
+        }
+        connect()
+        return () => {
+          stopped = true
+          window.clearTimeout(retryTimer)
+          if (socket) {
+            socket.onclose = null
+            socket.onmessage = null
+            socket.onerror = null
+            try { socket.close() } catch { /* already closed */ }
+          }
+          clearObjectUrl()
+        }
+      }, [vm.id, vm.owner_session, enabled])
+      return enabled ? frameUrl : null
+    }
     function formatSeconds(total) {
       if (typeof total !== 'number' || !Number.isFinite(total)) return '---'
       const clamped = Math.max(0, Math.round(total))
@@ -285,10 +481,11 @@ window.__ModuleLoader__.load({
       const expired = vm.expired === true || (typeof remaining === 'number' && remaining <= 0)
       const caps = vm.backend_capabilities ?? {}
       const canCapture = caps.screenshot !== undefined && caps.screenshot !== 'none'
+      const liveFrame = useScreenshotStream(vm, canCapture && vm.state === 'running')
       return h('article', { className: 'dsvmb_card' },
         h('div', { className: 'dsvmb_thumb' },
           canCapture
-            ? h('img', { src: screenshotUrl(vm, nonce), alt: vm.name, loading: 'lazy' })
+            ? h('img', { src: liveFrame ?? screenshotUrl(vm, nonce), alt: vm.name, loading: 'lazy' })
             : h('div', { className: 'dsvmb_thumbEmpty' }, t('note.screenshot_unavailable'))),
         h('div', { className: 'dsvmb_cardBody' },
           h('div', { className: 'dsvmb_name', title: vm.name }, vm.name),
@@ -393,10 +590,187 @@ window.__ModuleLoader__.load({
           h('td', null, (preset.tags ?? []).join(', ') || '---')))))
     }
 
-    function BackendTab({ data, t }) {
+    const SETUP_FIELDS_BY_BACKEND = {
+      pve: {
+        note: 'setup.pve_note',
+        fields: [
+          {
+            name: 'endpoint',
+            type: 'text',
+            label: 'setup.endpoint',
+            placeholder: 'setup.placeholder_endpoint',
+            hint: 'setup.optional',
+          },
+          {
+            name: 'token',
+            type: 'password',
+            label: 'setup.token',
+            placeholder: 'setup.placeholder_token',
+            hint: 'setup.token_hint',
+            secret: true,
+          },
+          {
+            name: 'node',
+            type: 'text',
+            label: 'setup.node',
+            placeholder: 'setup.placeholder_node',
+            hint: 'setup.optional',
+          },
+          {
+            name: 'storage',
+            type: 'text',
+            label: 'setup.storage',
+            placeholder: 'setup.placeholder_storage',
+            hint: 'setup.optional',
+          },
+          {
+            name: 'bridge',
+            type: 'text',
+            label: 'setup.bridge',
+            placeholder: 'setup.placeholder_bridge',
+            hint: 'setup.optional',
+          },
+          { name: 'insecure', type: 'checkbox', label: 'setup.insecure' },
+        ],
+      },
+      hyperv: {
+        note: 'setup.hyperv_note',
+        fields: [
+          {
+            name: 'endpoint',
+            type: 'text',
+            label: 'setup.endpoint',
+            placeholder: 'setup.placeholder_remote_endpoint',
+            hint: 'setup.optional',
+          },
+        ],
+      },
+      qemu: {
+        note: 'setup.local_note',
+        fields: [
+          {
+            name: 'endpoint',
+            type: 'text',
+            label: 'setup.endpoint',
+            placeholder: 'setup.placeholder_remote_endpoint',
+            hint: 'setup.optional',
+          },
+        ],
+      },
+      vmware: {
+        note: 'setup.local_note',
+        fields: [
+          {
+            name: 'endpoint',
+            type: 'text',
+            label: 'setup.endpoint',
+            placeholder: 'setup.placeholder_remote_endpoint',
+            hint: 'setup.optional',
+          },
+        ],
+      },
+      virtualbox: {
+        note: 'setup.local_note',
+        fields: [
+          {
+            name: 'endpoint',
+            type: 'text',
+            label: 'setup.endpoint',
+            placeholder: 'setup.placeholder_remote_endpoint',
+            hint: 'setup.optional',
+          },
+        ],
+      },
+    }
+    const SETUP_NO_REMOTE = { note: 'setup.no_remote_note', fields: [] }
+
+    function backendCapabilitySummary(caps) {
+      if (caps === null || typeof caps !== 'object') return '---'
+      return ['create', 'configure', 'screenshot', 'input', 'remote_connect', 'sandbox_disks']
+        .map(key => `${key}=${caps[key] === undefined ? '---' : String(caps[key])}`)
+        .join(' · ')
+    }
+
+    function BackendTab({ data, t, onRefresh }) {
       const backend = data.backend ?? {}
       const caps = backend.capabilities ?? {}
       const required = backend.required_privilege ?? {}
+      const backends = Array.isArray(data.backends) ? data.backends : []
+      const activeId = typeof backend.id === 'string' ? backend.id : ''
+      const [selected, setSelected] = useState(() => activeId || (backends[0]?.id ?? ''))
+      const [saving, setSaving] = useState(false)
+      const [saveError, setSaveError] = useState(null)
+      const [saved, setSaved] = useState(null)
+      const fieldRefs = useRef({})
+      const alive = useRef(true)
+
+      useEffect(() => {
+        alive.current = true
+        return () => { alive.current = false }
+      }, [])
+
+      const selectBackend = useCallback(id => {
+        setSelected(id)
+        setSaveError(null)
+        setSaved(null)
+      }, [])
+
+      const save = useCallback(async () => {
+        if (saving) return
+        if (selected === '') {
+          setSaveError(t('setup.need_backend'))
+          setSaved(null)
+          return
+        }
+        const config = SETUP_FIELDS_BY_BACKEND[selected] ?? SETUP_NO_REMOTE
+        const payload = { backend: selected }
+        const refs = fieldRefs.current ?? {}
+        for (const field of config.fields) {
+          const element = refs[field.name]
+          if (element === undefined || element === null) continue
+          if (field.type === 'checkbox') {
+            payload[field.name] = Boolean(element.checked)
+          } else {
+            const value = String(element.value ?? '').trim()
+            if (value !== '') payload[field.name] = value
+          }
+        }
+        // Clear the secret DOM input as soon as it has been copied into the
+        // request payload; it is never stored in React state.
+        for (const field of config.fields) {
+          if (!field.secret) continue
+          const element = refs[field.name]
+          if (element !== undefined && element !== null) element.value = ''
+        }
+        setSaving(true)
+        setSaveError(null)
+        setSaved(null)
+        let succeeded = false
+        try {
+          const result = await postBackendSetup(payload)
+          succeeded = true
+          await onRefresh?.()
+          if (alive.current) {
+            const warnings = Array.isArray(result?.warnings)
+              ? result.warnings.filter(item => typeof item === 'string')
+              : []
+            setSaved({ backend: result?.active_backend ?? selected, warnings })
+          }
+        } catch (failure) {
+          if (alive.current) setSaveError(String(failure?.message ?? failure))
+        } finally {
+          const currentRefs = fieldRefs.current ?? {}
+          for (const field of config.fields) {
+            const element = currentRefs[field.name]
+            if (element === undefined || element === null) continue
+            if (field.secret) element.value = ''
+            else if (succeeded && field.type === 'checkbox') element.checked = false
+            else if (succeeded) element.value = ''
+          }
+          if (alive.current) setSaving(false)
+        }
+      }, [onRefresh, saving, selected, t])
+
       const rows = [
         ['create', caps.create],
         ['configure', caps.configure],
@@ -406,13 +780,15 @@ window.__ModuleLoader__.load({
         ['input', caps.input],
         ['preset clone', caps.sandbox_disks],
       ]
+      const options = backends.length > 0 ? backends : (backend.id ? [backend] : [])
+      const setupConfig = SETUP_FIELDS_BY_BACKEND[selected] ?? SETUP_NO_REMOTE
       return h('div', null,
         h('dl', { className: 'dsvmb_kv' },
           h('dt', null, t('label.backend')),
           h('dd', null,
             `${backend.display_name ?? backend.id ?? '---'}`,
-            backend.implemented === false ? ' （未实现）' : '',
-            backend.available === false ? ` — ${backend.reason ?? '不可用'}` : ''),
+            backend.implemented === false ? ` (${t('label.implemented')}: ${t('label.no')})` : '',
+            backend.available === false ? ` — ${backend.reason ?? t('label.available') + ': ' + t('label.no')}` : ''),
           h('dt', null, t('label.token')),
           h('dd', null, data.token?.level ?? '---'),
           h('dt', null, t('label.sandbox_only')),
@@ -436,23 +812,111 @@ window.__ModuleLoader__.load({
             h('span', null, ': '),
             h('span', { className: 'dsvmb_mono' }, required[op] ?? '---')))),
         h('p', { className: 'dsvmb_note' }, t('note.backend_hint')),
+        h('div', { className: 'dsvmb_wizard' },
+          h('div', { className: 'dsvmb_sectionTitle', style: { marginTop: 0 } }, t('setup.title')),
+          h('div', { className: 'dsvmb_field' },
+            h('label', null, t('setup.select')),
+            options.length === 0
+              ? h('div', { className: 'dsvmb_hint' }, '---')
+              : h('div', { className: 'dsvmb_backendList', role: 'radiogroup', 'aria-label': t('setup.select') },
+                  options.map(entry => h('label', {
+                    key: entry.id,
+                    className: 'dsvmb_backendOption',
+                    'data-selected': selected === entry.id,
+                  },
+                    h('input', {
+                      type: 'radio',
+                      name: 'dsvmb-backend',
+                      value: entry.id,
+                      checked: selected === entry.id,
+                      disabled: saving,
+                      onChange: () => selectBackend(entry.id),
+                    }),
+                    h('div', { className: 'dsvmb_backendInfo' },
+                      h('div', { className: 'dsvmb_backendLine' },
+                        h('span', { className: 'dsvmb_name' }, entry.display_name ?? entry.id),
+                        h('span', { className: 'dsvmb_mono' }, entry.id),
+                        entry.active === true
+                          ? h('span', { className: 'dsvmb_badge' }, t('label.active'))
+                          : null,
+                        h('span', { className: 'dsvmb_badge' },
+                          `${t('label.available')}: ${entry.available ? t('label.yes') : t('label.no')}`),
+                        h('span', { className: 'dsvmb_badge' },
+                          `${t('label.implemented')}: ${entry.implemented ? t('label.yes') : t('label.no')}`)),
+                      h('div', { className: 'dsvmb_backendReason' },
+                        `${t('label.modes')}: ${(entry.modes ?? []).join(', ') || '---'}`),
+                      entry.available === false && typeof entry.reason === 'string' && entry.reason !== ''
+                        ? h('div', { className: 'dsvmb_backendReason' },
+                            `${t('label.reason')}: ${entry.reason}`)
+                        : null,
+                      h('div', { className: 'dsvmb_hint' },
+                        `${t('label.capability_summary')}: ${backendCapabilitySummary(entry.capabilities)}`)))))),
+          h('div', { className: 'dsvmb_sectionTitle', style: { marginTop: 12 } }, t('setup.fields')),
+          h('div', { className: 'dsvmb_hint' }, t(setupConfig.note)),
+          setupConfig.fields.length > 0
+            ? h('div', { className: 'dsvmb_form' },
+                setupConfig.fields.map(field => field.type === 'checkbox'
+                  ? h('label', { key: field.name, className: 'dsvmb_check' },
+                      h('input', {
+                        ref: element => { fieldRefs.current[field.name] = element },
+                        type: 'checkbox',
+                        disabled: saving,
+                      }),
+                      h('span', null, t(field.label)))
+                  : h('div', { key: field.name, className: 'dsvmb_field' },
+                      h('label', { htmlFor: `dsvmb-setup-${field.name}` }, t(field.label)),
+                      h('input', {
+                        id: `dsvmb-setup-${field.name}`,
+                        ref: element => { fieldRefs.current[field.name] = element },
+                        type: field.type,
+                        placeholder: t(field.placeholder),
+                        autoComplete: 'off',
+                        spellCheck: false,
+                        disabled: saving,
+                      }),
+                      field.hint
+                        ? h('div', { className: 'dsvmb_hint' }, t(field.hint))
+                        : null)))
+            : null,
+          saveError !== null
+            ? h('p', { className: 'dsvmb_error', role: 'alert', style: { margin: '10px 0 0' } },
+                `${t('setup.failed')}: ${saveError}`)
+            : null,
+          saved !== null
+            ? h('div', { className: 'dsvmb_success', role: 'status', style: { margin: '10px 0 0' } },
+                t('setup.saved'),
+                saved.warnings.length > 0
+                  ? h('div', null,
+                      h('div', { className: 'dsvmb_hint' }, t('setup.warnings')),
+                      h('ul', null, saved.warnings.map((warning, index) => h('li', { key: index }, warning))))
+                  : null)
+            : null,
+          h('div', { className: 'dsvmb_wizardActions' },
+            h('button', {
+              className: 'dsvmb_btn',
+              type: 'button',
+              disabled: saving || selected === '',
+              onClick: () => { void save() },
+            }, saving ? t('setup.saving') : t('setup.save')))),
         Array.isArray(data.backends) && data.backends.length > 0
           ? h('div', null,
-              h('div', { className: 'dsvmb_sectionTitle' }, '后端清单'),
+              h('div', { className: 'dsvmb_sectionTitle' }, t('setup.select')),
               h('table', { className: 'dsvmb_table' },
                 h('thead', null,
                   h('tr', null,
-                    h('th', null, 'ID'),
-                    h('th', null, '名称'),
-                    h('th', null, '可用'),
-                    h('th', null, '已实现'),
-                    h('th', null, '模式'))),
+                    h('th', null, t('label.id')),
+                    h('th', null, t('label.name')),
+                    h('th', null, t('label.available')),
+                    h('th', null, t('label.implemented')),
+                    h('th', null, t('label.modes')),
+                    h('th', null, t('label.reason')))),
                 h('tbody', null, data.backends.map(entry => h('tr', { key: entry.id },
                   h('td', { className: 'dsvmb_mono' }, entry.id),
                   h('td', null, entry.display_name ?? '---'),
                   h('td', null, entry.available ? t('label.yes') : t('label.no')),
                   h('td', null, entry.implemented ? t('label.yes') : t('label.no')),
-                  h('td', null, (entry.modes ?? []).join(', ') || '---'))))))
+                  h('td', null, (entry.modes ?? []).join(', ') || '---'),
+                  h('td', null, entry.reason || '---'))))))
           : null)
     }
 
@@ -580,10 +1044,10 @@ window.__ModuleLoader__.load({
         }
         if (tab === 'list') return h(VmTable, { vms, t, busy, now, onAct: act })
         if (tab === 'presets') return h(PresetTable, { presets, t })
-        if (tab === 'backend') return h(BackendTab, { data: data ?? {}, t })
+        if (tab === 'backend') return h(BackendTab, { data: data ?? {}, t, onRefresh: refresh })
         if (tab === 'grants') return h(GrantsTab, { grants, t })
         return h(AuditTab, { records, t })
-      }, [tab, vms, presets, grants, records, data, loading, busy, now, nonce, t, act, capture])
+      }, [tab, vms, presets, grants, records, data, loading, busy, now, nonce, t, act, capture, refresh])
 
       return h('section', { className: 'dsvmb_panel' },
         h('header', { className: 'dsvmb_head' },
@@ -627,6 +1091,7 @@ window.__ModuleLoader__.load({
         formatBytes,
         TABS,
         PANEL_ID,
+        dictionaries: { zh, en },
       },
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'vm-bridge client: dictionaries')
@@ -701,7 +1166,13 @@ window.__ModuleLoader__.load({
                 sidebarId: PANEL_ID,
                 sidebarOrder: 15,
                 tabs: TABS.slice(),
-                routes: ['/vm-bridge/state', '/vm-bridge/screenshot', '/vm-bridge/action'],
+                routes: [
+                  '/vm-bridge/state',
+                  '/vm-bridge/screenshot',
+                  '/vm-bridge/screenshot/stream',
+                  '/vm-bridge/action',
+                  '/vm-bridge/backend/setup',
+                ],
                 localeNamespace: NS,
                 seats: {
                   main: mainSeats,

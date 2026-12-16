@@ -19,11 +19,13 @@ plan; this file documents how to build, run and test what exists today.
 | M5 | DSH plugin host half (tools, projections, delegate elevation) | **done** |
 | M6 | DSH plugin client half (six-tab panel, sidebar, i18n, render tests) | **done** |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **done** — all seven backends implemented; VMware/QEMU/VirtualBox tested on real installations, PVE tested against a fake HTTPS API + VNC-over-WebSocket server, Hyper-V untested on a Home host without `vmms` |
+| M8 | Guest agent, snapshots, native Hyper-V WMI, remote QEMU, backend wizard, live frames | **main work done** — `vmbr-agent` + host client, native snapshots, Hyper-V WMI/remote paths, VirtualBox VNC-extpack mode, QEMU over SSH, PVE tickets, plugin setup wizard and WebSocket frame stream; Hyper-V/PVE/VirtualBox-extpack still lack live-host validation |
 
 All registered backends are real implementations. Capabilities are still
-declared honestly: for example Hyper-V exposes no screen/input and VirtualBox
-exposes keyboard input only (mouse injection needs its optional VNC extension
-pack or Guest Additions).
+declared honestly: Hyper-V uses WMI thumbnail/keyboard/mouse (requires a
+Hyper-V-capable host), VirtualBox uses keyboard-only until its optional VNC
+extension pack is detected, and a configured `vmbr-agent` upgrades screen/input
+to the in-guest desktop.
 
 ## Build
 
@@ -68,13 +70,15 @@ CTest also runs these integration tests (each real-backend test exits 0 with
 | CTest name | What it exercises |
 |---|---|
 | `unit` | doctest suites, including VMX generation and the RFB transport/pixel-format tests |
-| `cli_smoke` | CLI JSON envelope, scoping, sandbox rules, privilege gate, i18n |
+| `cli_smoke` | CLI JSON envelope, scoping, sandbox rules, privilege gate, i18n. **Contains a real `uac-self` round-trip and may prompt UAC; skip it in non-interactive sessions.** |
 | `qemu_fake_smoke` | QEMU backend against the in-repo fake `qemu-system`/`qemu-img` |
-| `qemu_real_smoke` | real QEMU: create/start/RFB screenshot/input/QMP pause-resume/stop/delete, qcow2 seal + backing-file sandbox |
-| `vmware_smoke` | real VMware Workstation: VMX create/configure/start/RFB capture/input/pause/stop, VMDK export + child copy |
-| `virtualbox_smoke` | real VirtualBox: VBoxManage create/configure/start, `screenshotpng` + WIC decode, keyboard scancodes, pause/stop, VDI export + differencing child |
-| `pve_fake_smoke` | PVE HTTPS/API REST lifecycle, configure/resize, noVNC URL, RFB-over-WebSocket capture/input, preset refusal |
+| `qemu_real_smoke` | real QEMU: create/start/RFB screenshot/input/QMP pause-resume/stop/delete, qcow2 internal snapshot create/list/restore/delete (running + paused, persists across restart), qcow2 seal + backing-file sandbox |
+| `vmware_smoke` | real VMware Workstation: VMX create/configure/start/RFB capture/input/pause/stop, `vmrun` snapshot create/list/revert/delete, VMDK export + child copy |
+| `virtualbox_smoke` | real VirtualBox: VBoxManage create/configure/start, `screenshotpng` + WIC decode, keyboard scancodes, pause/stop, snapshot take/list/restore/delete and running-restore CONFLICT, VDI export + differencing child |
+| `pve_fake_smoke` | PVE HTTPS/API REST lifecycle, configure/resize, noVNC URL, RFB-over-WebSocket capture/input, snapshot create/list/rollback/delete, preset refusal |
 | `mcp_client` | real stdio MCP client round-trip |
+| `agent_smoke` | standalone `vmbr-agent`: auth, /health, /exec, /upload + /download, /screen, /input validation, concurrency |
+| `agent_host_smoke` | host agent client: DPAPI token, per-VM endpoint, guest info/exec/upload/download, agent-preferred screenshot, unsupported-key refusal |
 
 `qemu_real_smoke` auto-detects `VMBRIDGE_QEMU_DIR`, `C:\msys64\ucrt64\bin`,
 `C:\msys64\mingw64\bin`, `C:\Program Files\qemu` and `PATH`. `pve_fake_smoke`
@@ -88,6 +92,7 @@ vmbridge version | help | status
 vmbridge setup --backend <id> [--sandbox-only] [--endpoint <url>] [--max-ttl-hours <n>]
                [--token <PVE API token>] [--node <node>] [--storage <storage>]
                [--bridge <bridge>] [--insecure]
+               [--guest-agent <url>] [--guest-agent-token <token>]
 vmbridge backend list|status|test [--backend <id>] [--available-only]
 vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group [--dry-run]
 vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <iso|+2h>]
@@ -97,11 +102,17 @@ vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <i
                      # qemu: whpx, virtio | windows-sandbox: vgpu
                      # vmware: guest_os=..., vhv | virtualbox: ostype=...
                      # hyperv: gen2, switch=..., guest_os=...
-                     # pve: node=..., storage=..., bridge=..., ostype=..., template=<vmid>
+                     # pve: node=..., storage=..., bridge=..., ostype=...,
+                     #      template=<vmid>, import_from=<pve-volume>
+                     # all backends: guest_agent=http://host:48231
 vmbridge vm list [--owner mine|all|<session>] [--state <s>] [--disposition <d>]
                  [--tag <t>] [--text <s>] [--preset ns:name] [--limit N] [--order ...]
 vmbridge vm get|state|configure|delete <id>     # id may also be passed as --id
 vmbridge vm start|stop|shutdown|pause|resume <id>
+vmbridge vm snapshot create <id> [--name <name>] [--description <text>]
+vmbridge vm snapshot list <id>
+vmbridge vm snapshot restore <id> --name <name>
+vmbridge vm snapshot delete <id> --name <name>   # id may also be passed as --id
 vmbridge preset list [--ns <n>] [--name <s>] [--tag <t>] [--os <o>] [--arch <a>]
                      [--backend <compat>] [--min-size <b>] [--max-size <b>]
                      [--text <s>] [--sort created_desc|name|size_asc|size_desc] [--limit N]
@@ -118,6 +129,9 @@ vmbridge input send <id> [--move x,y] [--click left|middle|right [--double]]
                          [--wheel dx,dy] [--text <ascii>] [--key <name>]
                          [--combo ctrl+alt+del]
 vmbridge connect info <id>
+vmbridge guest info|exec|upload|download <id> [--command ...] [--arg ...] [--cwd ...]
+                                              [--timeout-ms ...] [--file ...] [--to ...]
+                                              [--from ...] [--out ...] [--overwrite]
 vmbridge auth grant --to <session> (--vm <id> | --all) [--until <iso|+2h>] [--yes] [--note <t>]
 vmbridge auth revoke [--id <id>] [--session <grantee>] [--vm <id>]
 vmbridge auth list|requests
@@ -218,8 +232,9 @@ VirtualBox and any VMware instance with its built-in VNC enabled.
 
 * **Capture**: `screen capture <id> [--out <png>]` returns the frame size and the
   file path; the default path is `images\screens\<vm>-<timestamp>.png`.
-* **Stream**: `screen stream` writes N frames as files. The DSH plugin streams the
-  same frames over a WebSocket in M5.
+* **Stream**: `screen stream` writes N frames as files; the DSH plugin's
+  `/vm-bridge/screenshot/stream` WebSocket pushes the same captured PNG frames
+  for the monitor page (HTTP screenshot remains the fallback).
 * **Input**: `input send` accepts pointer, click, wheel, text, key and combo
   actions in one call and reports the accepted event list.
 * **Connect**: `connect info` describes how a human would attach (RDP/VNC/noVNC
@@ -318,8 +333,9 @@ returns the child's result under `data.result`. Properties:
 * `--config-dir` and `--session` are injected explicitly, because an elevated
   child receives a fresh environment and must not land in another store.
 * References are one-shot and expire after 24 hours.
-* `--mode delegate` (route through the DSH execution-privilege channel) is
-  deliberately reserved for milestone M5 and returns `NOT_IMPLEMENTED`.
+* `--mode delegate` is replayed by the DSH plugin through its execution-privilege
+  shell channel. A standalone kernel has no harness shell, so the CLI falls back
+  to one `uac-self` elevation and reports `requested_mode`, `fallback` and a note.
 * `vmbridge privilege grant-group` is the one-time alternative: it adds the user
   to `Hyper-V Administrators` so later operations need no prompt. `--dry-run`
   prints the exact `net localgroup` command without running it.
@@ -356,10 +372,102 @@ Environment variables used by automated tests and host overrides:
 | `VMBRIDGE_VBOX_DIR` | directory containing `VBoxManage.exe` (defaults to `Program Files\Oracle\VirtualBox` or `PATH`) |
 | `VMBRIDGE_POWERSHELL` | overrides the PowerShell executable used by the Hyper-V backend (test hook / custom host) |
 | `VMBRIDGE_PVE_TOKEN` | fallback PVE API token when no DPAPI-stored token is present (kept out of config files) |
+| `VMBRIDGE_AGENT_TOKEN` | fallback guest-agent bearer token when `guest_agent.token` is not stored |
+| `VMBRIDGE_QEMU_SSH` | override the `ssh.exe` used by QEMU remote mode (also lets tests inject a fake SSH) |
 | `VMBRIDGE_SANDBOX_EXE` | test-only override for the Windows Sandbox executable path (used by the .wsb unit tests on hosts without the feature) |
 
 The privilege hooks exercise the full `PERMISSION_INSUFFICIENT` round-trip on an
 already-elevated developer machine, which cannot otherwise reach that branch.
+
+## VM snapshots
+
+`vm snapshot create|list|restore|delete` works on mock, QEMU, VMware Workstation,
+VirtualBox, Proxmox VE and Hyper-V. Windows Sandbox keeps
+`capabilities.snapshot = false`; the CLI rejects it with `BACKEND_UNSUPPORTED`
+before calling the backend.
+
+* **Names**: 2-40 characters, an ASCII letter first, then ASCII letters, digits,
+  `_` or `-` (`^[A-Za-z][A-Za-z0-9_-]{1,39}$`, compatible with PVE's
+  `pve-configid`). Without `--name` the CLI generates
+  `snap-<UTC timestamp>-<4 hex>`. Invalid names are `INVALID_ARGUMENT`.
+* **IDs**: the VM id may be positional (`vm snapshot list <id>`) or passed as
+  `--id <id>`; `vm start <id>` and the other historical positional forms are
+  unchanged. Every action uses `load_vm` session authorization, the `snapshot`
+  privilege gate (`op = vm.snapshot`) and audit ops
+  `vm.snapshot.create|list|restore|delete`, with the caller's `--purpose`.
+* **JSON**: create returns the snapshot fields at the top level (`name`,
+  `description`, `created_at`, `state`, plus `vm_id`, `backend`, `operation`);
+  list returns `{vm_id, backend, total, snapshots:[...]}`; restore returns the
+  live `state`, `restored: true`, the snapshot fields and the captured snapshot
+  under `snapshot`; delete returns `{vm_id, backend, name, deleted: true}`.
+  `created_at`/`state` are `null` when the backend cannot determine them. Missing
+  snapshots are `NOT_FOUND`, duplicates `ALREADY_EXISTS`, and unsupported
+  runtime states `CONFLICT`.
+* **mock**: snapshot records live in the per-VM JSON file under `snapshots`;
+  restore rolls the recorded VM state (`running`/`paused`/`off`) back and records
+  survive backend/process restarts.
+* **QEMU**: qcow2 internal snapshots via QMP `human-monitor-command`
+  (`savevm`/`loadvm`/`delvm`/`info snapshots`). The VM must be running or paused
+  (otherwise `CONFLICT`, because the QMP monitor is the control path); snapshots
+  persist across stop/start. Description, creation time and captured state are
+  kept in the VM's `vm.json` because qcow2 has no description field.
+* **VMware Workstation**: `vmrun snapshot`, `listSnapshots`, `revertToSnapshot`
+  and `deleteSnapshot`; the state after a revert is re-probed with `vmrun list`.
+* **VirtualBox**: `VBoxManage snapshot <vm> take/list/restore/delete`. Taking a
+  snapshot works while running; restoring while running or paused is refused
+  with a clear `CONFLICT` (power the VM off first).
+* **PVE**: `GET`/`POST /nodes/<node>/qemu/<vmid>/snapshot`,
+  `POST .../snapshot/<snapname>/rollback` and
+  `DELETE .../snapshot/<snapname>`; UPIDs are followed with `wait_task`.
+* **Hyper-V**: PowerShell `Checkpoint-VM`, `Get-VMSnapshot`,
+  `Restore-VMSnapshot -Confirm:$false` and `Remove-VMSnapshot -Confirm:$false`
+  inside the existing `run_hyperv` local/remote wrapper.
+
+## Guest agent (M8)
+
+`vmbr-agent.exe` is a standalone Windows executable (built from
+`src/agent/`, own CMake target) that runs inside a guest VM and exposes a small
+HTTP/JSON API. It is self-contained (Winsock2 + GDI + WIC + Win32, static MSVC
+runtime, no `vmb_core` link). It is intended for the interactive logged-on user
+session, not Session 0.
+
+* **Endpoints**: `GET /health` (no auth), `GET /info`, `GET /screen` (raw PNG
+  plus width/height headers), `POST /input`, `POST /exec`, `POST /upload?path=...`
+  and `GET /download?path=...`. Everything except `/health` requires
+  `Authorization: Bearer <token>` or `X-Vmbr-Agent-Token`; the token must be
+  configured (`--token` or `VMBRIDGE_AGENT_TOKEN`) or the process refuses to
+  start. Bind defaults to `127.0.0.1`.
+* **Security/limits**: one request per connection, HTTP (no TLS), explicit
+  Content-Length (no chunked uploads), JSON 1 MiB, upload 64 MiB default, exec
+  output 4 MiB/stream, timeout kills the direct child. `/exec` uses
+  `CreateProcessW` with argv quoting (no shell unless you invoke one). The agent
+  token is a broad guest credential; keep the agent on loopback/host-only
+  networking.
+* **Installer**: `src/agent/install.ps1` stages the exe, launcher, config and a
+  CurrentUser-DPAPI token blob, registers a logon task (or Startup shortcut),
+  or can be run with `-SkipRegistration` for preset image provisioning. See
+  `src/agent/README.md` for the full API, limits and preinstall checklist.
+* **Host integration**: `util/credentials` stores the shared token under
+  `guest_agent.token`; `setup --guest-agent-token <token>` saves it. A VM gets an
+  endpoint via `vm create ... --extra guest_agent=http://host:48231` or the
+  `guest_agent.endpoint` meta fallback (`setup --guest-agent <url>`). When a VM
+  has a usable endpoint+token, the kernel's `screen capture` / `screen stream` /
+  `input send` automatically prefer the agent and the VM view advertises
+  `screenshot/input: full` + `guest_agent: true` for that VM. Without an agent
+  the original backend path is used unchanged.
+* **CLI**: `guest info|exec|upload|download <id>` exposes the remaining agent
+  operations. `guest exec --command <exe> --arg <value>... --cwd ... --timeout-ms ...`
+  returns stdout/stderr/exit_code/timed_out; non-zero exits are data (`ok:false`)
+  not protocol failures. Upload/download are binary-exact; upload defaults to
+  refusing overwrite unless `--overwrite`.
+* **Tests**: `agent_smoke.ps1` covers startup/auth/exec quoting/timeout/output
+  cap/upload+download/validation/concurrency/screenshot; `agent_host_smoke.ps1`
+  covers DPAPI setup, per-VM endpoint, capabilities, info/exec/upload/download,
+  agent-preferred screen capture and a refused unsupported key. The current
+  environment's interactive desktop capture produced a 5120×1600 PNG; real
+  click/keyboard injection was intentionally not exercised on the host desktop.
+  The scheduled-task registration branch is interchangeable with Startup
+  fallback and needs a disposable guest for full validation.
 
 ## QEMU backend (M7)
 
@@ -389,7 +497,14 @@ reports which half is missing and why.
   asynchronous event lines, and connect retries cover the start-up window.
 * **Presets**: `preset register --from-vm` runs `qemu-img convert -O qcow2`
   (flattening the backing chain) and records format `qcow2`.
-* **Scope**: local only for now (SSH tunnels for remote QEMU are not implemented).
+* **Remote (`--endpoint`)**: `setup --backend qemu --endpoint user@host[:port]`
+  starts the remote QEMU over OpenSSH with a local `ssh -L` tunnel for VNC and
+  QMP. Remote paths live under `qemu.remote_root` (default
+  `$HOME/.local/share/vmbridge`), QEMU binaries can be selected with
+  `qemu.remote_bin`, and remote ISO paths must already exist on that host.
+  Local preset/disk upload is not supported in remote mode
+  (`sandbox_disks:false`). No real SSH host was available here; a fake SSH E2E
+  exercised the full remote lifecycle with real QEMU 11.1.4.
 
 Two QEMU integration tests exist. `qemu_fake_smoke` sets `VMBRIDGE_QEMU_DIR` to
 the `fake-qemu` build directory; the test doubles implement the `qemu-img`
@@ -449,9 +564,14 @@ from the Tsinghua TUNA mirror.
   keys/combos (US scancode set 1, including modifiers and extended keys).
   VirtualBox 7.2.24 does **not** bundle the VRDE VNC extension (the test install
   reported `No extension pack by the name 'VNC'`), and `VBoxManage controlvm`
-  has no mouse injection command. Therefore the backend declares
-  `input: keyboard` and `remote_connect: false`; mouse events and `connect info`
-  return `BACKEND_UNSUPPORTED` with the capability explanation.
+  has no mouse injection command. Therefore without that extension the backend
+  declares `input: keyboard` and `remote_connect: false`; mouse events and
+  `connect info` return `BACKEND_UNSUPPORTED` with the capability explanation.
+* **When a VNC extension pack is installed**: `VBoxManage list extpacks` is
+  parsed for a usable VNC pack; new VMs then get VRDE VNC on loopback, full
+  RFB pointer/keyboard input, `remote_connect: true` and `input: full`. The
+  extension pack was not available on this host, so that branch is covered by
+  parser unit tests and a fake-VBoxManage command check only.
 * **Presets**: `preset register --from-vm` uses `clonemedium ... --format VDI`,
   copies the result to the preset store and runs `internalcommands sethduuid`
   on the exported file so the preset is a distinct medium. A preset-backed VM is
@@ -489,14 +609,19 @@ the PVE REST calls used below plus an RFB 3.8 server tunnelled over WebSocket.
   `Sec-WebSocket-Protocol: binary`) via the new `rfb::Transport` seam. The same
   RFB capture and input code is therefore used as for QEMU/VMware. (WinHTTP
   WebSocket APIs require Windows 8/Server 2012 or newer.)
-* **Connect info**: returns `kind: novnc` and the Proxmox web-UI console URL
-  (`?console=kvm&novnc=1&vmid=...&node=...`); the user signs in to the PVE UI
-  for the browser console, while the kernel uses the API token.
-* **Presets**: local preset image files are not supported; capabilities declare
-  `sandbox_disks: false`, `preset_style: none`, and an attempt to create a VM
-  with a local `--preset` fails with `BACKEND_UNSUPPORTED` before touching the
-  API. PVE storage-native linked clones from a template are supported through
-  `--extra template=<vmid>`.
+* **Connect info**: returns `kind: novnc`, the Proxmox web-UI console URL
+  (`?console=kvm&novnc=1&vmid=...&node=...`), plus the short-lived `vncproxy`
+  ticket/password and a `websocket_url` for direct VNC-over-WebSocket. The API
+  token is not a browser cookie, so the PVE web login is still required for the
+  browser console; the ticket/password are returned only by this call and are
+  not persisted or audited.
+* **Presets**: local preset image files are not uploaded/imported; capabilities
+  declare `sandbox_disks: false`, `preset_style: none`, and a local `--preset`
+  attempt fails with `BACKEND_UNSUPPORTED` before touching the API. PVE
+  storage-native linked clones from a template are supported through
+  `--extra template=<vmid>`; `--extra import_from=<pve-volume>` lets PVE create
+  a disk from a volume that already exists on the node (the CLI validates and
+  sends `scsi0=<storage>:0,import-from=<source>`).
 * **Test evidence**: `pve_fake_smoke.ps1` asserts token encryption, setup,
   backend test/capabilities, create, configure/resize, start, noVNC URL, RFB
   PNG capture over WebSocket, input, suspend/resume state mapping, shutdown,
@@ -520,13 +645,18 @@ review and the unavailable-diagnostic path were exercised here.
 * **Power/state**: `Start-VM`, `Stop-VM`, `Resume-VM`, `Pause-VM`, `Save-VM`,
   `Remove-VM`; state read from `Get-VM`. Every script is wrapped in
   try/catch and returns one JSON object; stdout/stderr are drained concurrently.
-* **Disks**: VHDX files live under `images\hyperv\<ref>`; presets are exposed as
-  read-only VHDX and children are built with `New-VHD -ParentPath`. Remote mode's
-  PowerShell remoting wrapper is implemented but not validated on a live host;
-  disk paths in that mode must be valid on the remote machine.
-* **Capabilities**: `screenshot: none`, `input: none` (Hyper-V offers no native
-  arbitrary-guest framebuffer/keyboard API here), `remote_connect: true` returning
-  `kind: vmconnect`; requires an elevated token for local operations.
+* **Disks**: VHDX files live under `images\hyperv\<ref>` in local mode; presets
+  are exposed as read-only VHDX and children are built with `New-VHD
+  -ParentPath`. In remote mode (`hyperv.endpoint` non-empty) the VM directory is
+  `C:\ProgramData\vmbridge\images\hyperv\<ref>` on the remote host (override with
+  `hyperv.root`), and local preset import/export is disabled
+  (`sandbox_disks:false`) because files cannot be copied through WinRM.
+* **Capabilities**: `screenshot: full` via WMI v2
+  `GetVirtualSystemThumbnailImage` (RGB565→BGRA in the kernel), `input: full`
+  via `Msvm_Keyboard`/`Msvm_SyntheticMouse`, `remote_connect: true` returning
+  `kind: vmconnect`; requires an elevated token for local operations. The WMI
+  path is implemented but could only be syntax/unit tested on this Home host
+  without `vmms`.
 
 ## Windows Sandbox backend (M7)
 
@@ -565,7 +695,8 @@ destroy without launching a real sandbox.
 src/util/      error codes, argv parser, text/time helpers, SQLite wrapper
 src/core/      paths, i18n, privilege gate, store, session scoping, backend registry
 src/backends/  mock, hyperv, vmware, virtualbox, pve, qemu, windows-sandbox, shared vnc/rfb helpers
+src/agent/     vmbr-agent guest HTTP service + host-side agent client (client.cpp)
 src/cli/       command dispatch and the JSON envelope
-tests/         doctest suites, CLI smoke, fake-QEMU + fake-PVE servers, real VMware/QEMU/VirtualBox smokes
+tests/         doctest suites, CLI smoke, fake-QEMU + fake-PVE servers, real VMware/QEMU/VirtualBox smokes, agent smokes
 third_party/   nlohmann/json 3.11.3, doctest 2.4.11, SQLite 3.55.0 (vendored)
 ```

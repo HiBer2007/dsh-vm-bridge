@@ -89,6 +89,23 @@ try {
     $r.exit -eq 0 -and $r.json.data.accepted -eq $true
   }
 
+  Check 'VMware snapshots create and list through vmrun' {
+    $create = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name',
+      'vmware-snap', '--description', 'before power cycle', '--purpose',
+      'vmware smoke snapshot')
+    if ($create.exit -ne 0) { throw "VMware snapshot create failed: $($create.raw)" }
+    $dup = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:vmId, '--name', 'vmware-snap')
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $snap = $list.json.data.snapshots | Where-Object { $_.name -eq 'vmware-snap' } |
+      Select-Object -First 1
+    return $create.exit -eq 0 -and $create.json.data.name -eq 'vmware-snap' -and
+      $create.json.data.description -eq 'before power cycle' -and
+      $create.json.data.state -eq 'running' -and $create.json.data.created_at -and
+      $dup.exit -eq 1 -and $dup.json.error.code -eq 'ALREADY_EXISTS' -and
+      $list.exit -eq 0 -and ($null -ne $snap) -and
+      $snap.description -eq 'before power cycle' -and $snap.state -eq 'running'
+  }
+
   Check 'pause/resume and power-off use vmrun' {
     $pause = Invoke-Vmbridge @('vm', 'pause', $script:vmId)
     $paused = Invoke-Vmbridge @('vm', 'state', $script:vmId)
@@ -98,6 +115,32 @@ try {
       $paused.json.data.state -eq 'paused' -and
       $resume.exit -eq 0 -and $resume.json.data.state -eq 'running' -and
       $stop.exit -eq 0 -and $stop.json.data.state -eq 'off'
+  }
+
+  Check 'VMware snapshots list, revert and delete through vmrun' {
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name',
+      'vmware-snap')
+    if ($restore.exit -ne 0) { throw "VMware snapshot restore failed: $($restore.raw)" }
+    $state = Invoke-Vmbridge @('vm', 'state', $script:vmId)
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name',
+      'vmware-snap')
+    $gone = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:vmId)
+    $missing = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:vmId, '--name',
+      'vmware-snap')
+    $missingDelete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:vmId, '--name',
+      'vmware-snap')
+    $stop = Invoke-Vmbridge @('vm', 'stop', $script:vmId)
+    return $list.exit -eq 0 -and
+      @($list.json.data.snapshots | Where-Object { $_.name -eq 'vmware-snap' }).Count -eq 1 -and
+      $restore.exit -eq 0 -and $restore.json.data.restored -eq $true -and
+      $restore.json.data.state -in @('off', 'running', 'paused', 'saved') -and
+      $state.exit -eq 0 -and $state.json.data.state -eq $restore.json.data.state -and
+      $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true -and
+      $gone.exit -eq 0 -and $gone.json.data.total -eq 0 -and
+      $missing.exit -eq 1 -and $missing.json.error.code -eq 'NOT_FOUND' -and
+      $missingDelete.exit -eq 1 -and $missingDelete.json.error.code -eq 'NOT_FOUND' -and
+      $stop.exit -eq 0
   }
 
   Check 'preset register exports the VMware disk as vmdk' {

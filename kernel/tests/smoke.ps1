@@ -117,6 +117,93 @@ try {
     $r.exit -eq 0 -and $r.json.data.config.cpu -eq 8
   }
 
+  # ---- VM snapshots -------------------------------------------------------
+  Check 'vm snapshot create records name, description, state and timestamp' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:createdId, '--name', 'baseline',
+      '--description', 'before snapshot test', '--purpose', 'smoke snapshot baseline')
+    $r.exit -eq 0 -and $r.json.data.name -eq 'baseline' -and
+      $r.json.data.description -eq 'before snapshot test' -and
+      $r.json.data.state -eq 'running' -and $r.json.data.created_at -and
+      $r.json.data.vm_id -eq $script:createdId -and
+      $r.json.data.operation -eq 'vm.snapshot.create'
+  }
+
+  Check 'a duplicate snapshot name is ALREADY_EXISTS' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:createdId, '--name', 'baseline')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'ALREADY_EXISTS'
+  }
+
+  Check 'vm snapshot list reports snapshots in positional and --id forms' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:createdId)
+    $byId = Invoke-Vmbridge @('vm', 'snapshot', 'list', '--id', $script:createdId)
+    $snap = $r.json.data.snapshots | Where-Object { $_.name -eq 'baseline' }
+    $r.exit -eq 0 -and $r.json.data.total -eq 1 -and ($null -ne $snap) -and
+      $snap.description -eq 'before snapshot test' -and $snap.state -eq 'running' -and
+      $byId.exit -eq 0 -and $byId.json.data.total -eq 1
+  }
+
+  Check 'snapshot names must use the portable identifier form' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:createdId, '--name', 'bad name')
+    $r.exit -eq 1 -and $r.json.error.code -eq 'INVALID_ARGUMENT'
+  }
+
+  Check 'snapshot restore rolls the VM back to the captured state' {
+    [void](Invoke-Vmbridge @('vm', 'configure', $script:createdId, '--cpu', '32'))
+    [void](Invoke-Vmbridge @('vm', 'pause', $script:createdId))
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:createdId, '--name', 'baseline')
+    $state = Invoke-Vmbridge @('vm', 'state', $script:createdId)
+    $r.exit -eq 0 -and $r.json.data.restored -eq $true -and
+      $r.json.data.state -eq 'running' -and $r.json.data.name -eq 'baseline' -and
+      $state.json.data.state -eq 'running'
+  }
+
+  Check 'snapshot create defaults to a safe generated name' {
+    $r = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:createdId,
+      '--description', 'default named')
+    $name = $r.json.data.name
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:createdId, '--name', $name)
+    $r.exit -eq 0 -and $name -match '^snap-[0-9]{14}-[0-9a-f]{4}$' -and
+      $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true
+  }
+
+  Check 'snapshot delete removes it and missing snapshots are NOT_FOUND' {
+    $delete = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:createdId, '--name', 'baseline')
+    $list = Invoke-Vmbridge @('vm', 'snapshot', 'list', $script:createdId)
+    $restore = Invoke-Vmbridge @('vm', 'snapshot', 'restore', $script:createdId, '--name', 'baseline')
+    $again = Invoke-Vmbridge @('vm', 'snapshot', 'delete', $script:createdId, '--name', 'baseline')
+    $delete.exit -eq 0 -and $delete.json.data.deleted -eq $true -and
+      $list.json.data.total -eq 0 -and $restore.json.error.code -eq 'NOT_FOUND' -and
+      $again.json.error.code -eq 'NOT_FOUND'
+  }
+
+  Check 'snapshot operations are audited with their purpose' {
+    $r = Invoke-Vmbridge @('audit', 'list', '--limit', '80')
+    $ops = @($r.json.data.records | ForEach-Object { $_.op })
+    $purposes = @($r.json.data.records | ForEach-Object { $_.purpose })
+    $r.exit -eq 0 -and ($ops -contains 'vm.snapshot.create') -and
+      ($ops -contains 'vm.snapshot.list') -and ($ops -contains 'vm.snapshot.restore') -and
+      ($ops -contains 'vm.snapshot.delete') -and
+      ($purposes -contains 'smoke snapshot baseline')
+  }
+
+  Check 'snapshot operations pass the snapshot privilege gate' {
+    $env:VMBRIDGE_FAKE_TOKEN = 'none'
+    $env:VMBRIDGE_MOCK_PRIVILEGE = 'admin'
+    try {
+      $r = Invoke-Vmbridge @('vm', 'snapshot', 'create', $script:createdId, '--name', 'needs-admin')
+      $r.exit -eq 1 -and $r.json.error.code -eq 'PERMISSION_INSUFFICIENT' -and
+        $r.json.error.op -eq 'vm.snapshot'
+    } finally {
+      Remove-Item Env:\VMBRIDGE_FAKE_TOKEN -ErrorAction SilentlyContinue
+      Remove-Item Env:\VMBRIDGE_MOCK_PRIVILEGE -ErrorAction SilentlyContinue
+    }
+  }
+
+  Check 'windows-sandbox advertises no snapshot capability' {
+    $r = Invoke-Vmbridge @('backend', 'status', '--backend', 'windows-sandbox')
+    $r.exit -eq 0 -and $r.json.data.capabilities.snapshot -eq $false
+  }
+
   Check 'audit trail recorded purpose strings' {
     $r = Invoke-Vmbridge @('audit', 'list', '--limit', '50')
     $purposes = @($r.json.data.records | ForEach-Object { $_.purpose })
@@ -523,10 +610,9 @@ try {
     $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
   }
 
-  Check 'delegate elevation is reserved for the DSH plugin (M5)' {
+  Check 'delegate elevation falls back to uac-self for an unknown operation reference' {
     $r = Invoke-Vmbridge @('privilege', 'elevate', '--mode', 'delegate', '--op-ref', 'x')
-    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_IMPLEMENTED' -and
-      $r.json.error.milestone -eq 'M5'
+    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
   }
 
   Check 'privilege grant-group reports the one-time group command' {
@@ -609,10 +695,12 @@ try {
     $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_FOUND'
   }
 
-  Check 'unimplemented subcommands report NOT_IMPLEMENTED with a milestone' {
-    $r = Invoke-Vmbridge @('vm', 'snapshot', '--id', 'ffffffffffff')
-    $r.exit -eq 1 -and $r.json.error.code -eq 'NOT_IMPLEMENTED' -and
-      $r.json.error.milestone -eq 'M7'
+  Check 'help documents the snapshot commands and their id forms' {
+    $r = Invoke-Vmbridge @('help')
+    $usage = $r.json.data.usage
+    $r.exit -eq 0 -and $usage.Contains('vm snapshot create') -and
+      $usage.Contains('vm snapshot list') -and $usage.Contains('vm snapshot restore') -and
+      $usage.Contains('vm snapshot delete') -and $usage.Contains('--id')
   }
 
   Check 'mcp and the newer command groups are documented in help' {
