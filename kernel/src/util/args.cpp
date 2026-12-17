@@ -13,7 +13,7 @@ const std::set<std::string>& common_switch_names() {
       "remote", "verbose", "confirm", "dry-run", "wait", "quiet", "help",
       "version", "keep-disk", "no-wipe", "pretty", "start", "immediate",
       "available-only", "include-unavailable", "stream", "sandbox",
-      "privilege-elevated", "as-user", "insecure", "overwrite",
+      "privilege-elevated", "as-user", "insecure", "overwrite", "double",
   };
   return kSwitches;
 }

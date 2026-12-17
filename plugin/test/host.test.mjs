@@ -23,22 +23,28 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const KERNEL =
   process.env.VMBRIDGE_KERNEL ?? path.join(HERE, '..', '..', 'kernel', 'build', 'vmbridge.exe')
 
-const { apply, __internals } = await import('../index.js')
+const { apply, inject, __internals } = await import('../index.js')
 
 function fakeCtx(options = {}) {
   const state = {
     tools: [],
     commands: [],
     projections: [],
+    promptSections: [],
     effects: [],
     routes: [],
     upgrades: [],
     injected: [],
+    listeners: [],
   }
   const ctx = {
     effect(fn) {
       const dispose = fn()
       state.effects.push(dispose)
+      return () => {}
+    },
+    on(name, handler) {
+      state.listeners.push({ name, handler })
       return () => {}
     },
     tools: {
@@ -56,6 +62,12 @@ function fakeCtx(options = {}) {
     sessionProjections: {
       register(unit) {
         state.projections.push(unit)
+        return () => {}
+      },
+    },
+    systemPrompt: {
+      section(definition) {
+        state.promptSections.push(definition)
         return () => {}
       },
     },
@@ -181,6 +193,31 @@ test('registers exactly the kernel tool set with mandatory purposes', () => {
   }
 })
 
+test('registers the mandatory, always-on sandbox-first system prompt', () => {
+  // The prompt service is a hard dependency: without it the plugin must not
+  // activate with a silently missing policy.
+  assert.ok(inject.includes('systemPrompt'))
+
+  const state = applyPlugin()
+  assert.equal(state.promptSections.length, 1)
+  const section = state.promptSections[0]
+  assert.equal(section.name, __internals.SYSTEM_PROMPT_NAME)
+  assert.equal(section.name, 'vm-bridge:sandbox-first')
+  assert.equal(section.order, __internals.SYSTEM_PROMPT_ORDER)
+  assert.equal(section.order, 550)
+  assert.equal(section.text, __internals.SYSTEM_PROMPT_TEXT)
+  assert.match(section.text, /优先在沙箱与虚拟机中进行测试与调试任务/)
+  assert.equal(section.interpolate, false)
+  assert.equal(section.complete, undefined, 'a policy section must not replace the whole prompt')
+  assert.match(section.retirement, /\S/)
+
+  // No user-facing config can disable the policy: even an unrelated config
+  // object still registers the exact section.
+  const configured = applyPlugin({ httpRoutes: false, kernelPath: 'not-the-kernel.exe' })
+  assert.equal(configured.promptSections.length, 1)
+  assert.deepEqual(configured.promptSections[0], section)
+})
+
 test('the harness tool table matches the kernel MCP catalog', async () => {
   const child = spawn(KERNEL, ['mcp'], { windowsHide: true })
   let buffer = ''
@@ -290,7 +327,7 @@ test('a tool call reaches the mock backend and is audited', async () => {
     })
     assert.equal(setup.status, 0)
 
-    const state = applyPlugin({ configDir: home })
+    const state = authorizedPlugin({ configDir: home })
     const byName = new Map(state.tools.map(definition => [definition.name, definition]))
     const exec = { agent: { session: { id: 'plugin-test-session' } } }
 
@@ -313,6 +350,56 @@ test('a tool call reaches the mock backend and is audited', async () => {
     const audit = await byName.get('vm_audit_list').execute({ limit: 20, purpose: 'check' }, exec)
     const purposes = audit.records.map(record => record.purpose)
     assert.ok(purposes.includes('create from the plugin test'))
+
+    // The console panel queries as its synthetic viewer session. Its state
+    // payload must still expose the VM and the owning session's audit records;
+    // the audit query must not be narrowed to that synthetic session id.
+    const panel = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=ui:console',
+      body: '',
+    })
+    assert.equal(panel.statusCode, 200)
+    const panelState = panel.json()
+    assert.equal(panelState.ok, true)
+    assert.ok(panelState.data.vms.some(vm => vm.id === created.id))
+    assert.ok(panelState.data.audit.some(record => record.purpose === 'create from the plugin test'))
+    assert.equal(
+      panelState.data.backends.find(item => item.id === 'mock')?.capabilities?.screenshot,
+      'full',
+    )
+
+    const input = await byName.get('vm_input_send').execute(
+      {
+        id: created.id,
+        move: '120,80',
+        click: 'left',
+        double_click: true,
+        purpose: 'show a virtual pointer on the preview',
+      },
+      exec,
+    )
+    assert.equal(input.accepted, true)
+    const pointerPanel = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=ui:console',
+      body: '',
+    })
+    const pointer = pointerPanel.json().data.pointer_feedback.find(item => item.vm_id === created.id)
+    assert.ok(pointer, 'a pointer action must create virtual pointer feedback')
+    assert.equal(pointer.x, 120)
+    assert.equal(pointer.y, 80)
+    assert.deepEqual(pointer.gesture, { kind: 'click', count: 2 })
+    assert.ok(pointer.expires_at > pointer.updated_at)
+    const turnEnd = state.listeners.find(listener => listener.name === 'session/event')
+    assert.ok(turnEnd, 'the plugin must listen for session turn end')
+    turnEnd.handler({ id: 'plugin-test-session' }, { type: 'turn/end' })
+    const cleared = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=ui:console',
+      body: '',
+    })
+    assert.equal(cleared.json().data.pointer_feedback.some(item => item.vm_id === created.id), false)
 
     // Missing purpose is refused before the kernel is touched.
     await assert.rejects(
@@ -560,4 +647,48 @@ test('locale resource files keep aligned keys and document the setup hint', () =
       assert.ok(locale.setup[key].length > 0)
     }
   }
+})
+
+test('virtual pointer feedback keeps DSH-style per-window owner lifetimes', () => {
+  const {
+    POINTER_STAY_MS,
+    pointerGestureFromResult,
+    recordPointerFeedback,
+    clearPointerFeedbackOwner,
+    listPointerFeedback,
+    pointerFeedbackForVm,
+  } = __internals
+  const board = new Map()
+  const moveClick = {
+    events: [
+      { kind: 'move', x: 10, y: 20 },
+      { kind: 'click', x: 10, y: 20, double: true, button: 'left' },
+    ],
+  }
+  assert.deepEqual(pointerGestureFromResult(moveClick), {
+    x: 10,
+    y: 20,
+    gesture: { kind: 'click', count: 2 },
+  })
+  assert.equal(pointerGestureFromResult({ events: [{ kind: 'text', text: 'hi', x: 0, y: 0 }] }), null)
+  assert.equal(pointerGestureFromResult({ events: [{ kind: 'wheel', x: 5, y: 7, dx: 0, dy: -3 }] }).gesture.kind, 'wheel')
+
+  recordPointerFeedback(board, 'session-a', 'vm-1', moveClick, 1000)
+  const afterA = pointerFeedbackForVm(board, 'vm-1', 1000)
+  assert.equal(afterA.owners, undefined)
+  assert.equal(afterA.expires_at, 1000 + POINTER_STAY_MS)
+  assert.deepEqual(afterA.gesture, { kind: 'click', count: 2 })
+
+  recordPointerFeedback(board, 'session-b', 'vm-1', { events: [{ kind: 'wheel', x: 30, y: 40, dx: 1, dy: 2 }] }, 2000)
+  const shared = pointerFeedbackForVm(board, 'vm-1', 2000)
+  assert.equal(shared.x, 30)
+  assert.deepEqual(shared.gesture, { kind: 'wheel', dx: 1, dy: 2 })
+  assert.ok(shared.expires_at >= 2000 + POINTER_STAY_MS)
+
+  const changed = clearPointerFeedbackOwner(board, 'session-a', 3000)
+  assert.deepEqual(changed, ['vm-1'])
+  assert.ok(pointerFeedbackForVm(board, 'vm-1', 3000), 'another owner still holds the shared pointer')
+  clearPointerFeedbackOwner(board, 'session-b', 3000)
+  assert.equal(pointerFeedbackForVm(board, 'vm-1', 3000), null)
+  assert.equal(listPointerFeedback(board, 3000).length, 0)
 })

@@ -27,7 +27,7 @@
 - **VM 快照**：`vm snapshot create/list/restore/delete <id>`；mock/QEMU/VMware/VirtualBox/PVE/Hyper-V 各自使用原生快照，Windows Sandbox 诚实地不支持
 - **M8 Guest Agent**：`vmbr-agent.exe` 提供 guest 内桌面 PNG、完整键鼠、进程执行与文件上传/下载；`setup --guest-agent-token` 用 DPAPI 保存 token，VM 可通过 `--extra guest_agent=http://host:48231` 启用，`screen capture`/`input send` 自动优先使用；CLI 另有 `guest info|exec|upload|download`
 - **QEMU over SSH**：`setup --backend qemu --endpoint user@host` 在 POSIX 远程主机运行 QEMU，使用本地 `ssh.exe` 双端口转发 VNC/QMP；远程模式不支持本地预设/ISO 上传
-- **插件**：后端设置向导可切换后端并录入 PVE 凭据；监视页通过 WebSocket `/vm-bridge/screenshot/stream` 接收实时 PNG 帧；包含 `plugin/docs/DETAIL.md`
+- **插件**：后端设置向导可切换后端并录入 PVE 凭据；监视页通过 WebSocket `/vm-bridge/screenshot/stream` 接收实时 PNG 帧，并借鉴 DSH CUA animations 的虚拟反馈指针（按 VM 预览显示、Session owner 持有/30 秒淡出；纯视觉提示，不是独立多指针输入）；包含 `plugin/docs/DETAIL.md`；Host 无条件注册「优先在沙箱与虚拟机中进行测试与调试任务」的强制系统提示词（不含关闭开关）
 - **CLI delegate**：`privilege elevate --mode delegate` 在独立 CLI 中按文档回退为单次 `uac-self` 并注明；DSH 插件的 delegate 路由仍走 harness shell
 
 ## 安装与构建

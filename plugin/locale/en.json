@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "VM bridge",
-    "description": "Creates and drives virtual machines through the vmbridge kernel: 20 session-scoped tools for Hyper-V, VMware, VirtualBox, QEMU/VNC, Proxmox VE and Windows Sandbox, with read-only preset disks, sandbox expiry, screen capture, input injection and a management UI.",
+    "description": "Creates and drives virtual machines through the vmbridge kernel: 20 session-scoped tools for Hyper-V, VMware, VirtualBox, QEMU/VNC, Proxmox VE and Windows Sandbox, with read-only preset disks, sandbox expiry, screen capture, input injection, a management UI and an always-on sandbox-first system prompt.",
     "detail": "docs/DETAIL.md"
   },
   "panel": {

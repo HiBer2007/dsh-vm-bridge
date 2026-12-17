@@ -227,6 +227,9 @@ export function startScreenshotStream({
   return {
     close: closeSocket,
     frames: () => frameCount,
+    // The Host uses this channel for small JSON control messages (for example
+    // the virtual-pointer feedback for a VM). Returns false after close.
+    send: value => sendText(value),
   }
 }
 

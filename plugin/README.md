@@ -17,6 +17,11 @@ design contract.
   no VM command runs.
 * **`delegate` elevation**: replays a refused command through the harness shell,
   which the execution-privilege selector can run elevated.
+* **Always-on system prompt**: the Host unconditionally registers the global
+  `vm-bridge:sandbox-first` section, so every agent is told to prefer sandboxes
+  and virtual machines for testing and debugging. It is a hard dependency of the
+  row (`systemPrompt` is in `inject`) and has no configuration switch; the
+  section stays active if VM tools are restricted.
 
 All VM logic stays in the kernel. This row only translates tool calls into kernel
 commands, so the CLI, the MCP server and the plugin cannot drift apart — a test
@@ -72,6 +77,29 @@ through the same browser-session check as the HTTP routes; the kernel still
 performs the per-VM scope check, privilege gate and capture. `frameCount` is
 deliberately not exposed by the state route, so the stream never widens the
 capability surface.
+
+## Virtual pointer feedback
+
+Borrowing the visual feedback model of DSH's Computer Use animations, the
+monitor page shows a click-through virtual pointer over a VM preview after a
+successful `vm_input_send` containing `move`, `click` or `wheel`. It is a hint
+only: every input still goes through the existing kernel/backend/guest-agent
+path. Like one DSH CUA target window, one VM preview has one pointer; the
+calling Session is an `owner` of that pointer. Several Sessions can keep the
+same VM's pointer visible, new actions move it and reset the 30-second stay,
+and `turn/end` / `agent/disposed` release only that owner. `GET
+/vm-bridge/state` returns the active `pointer_feedback` snapshot and the
+existing screenshot WebSocket also pushes `{ "ok": true, "type": "pointer",
+"vm": "...", "pointer": ... }` text control messages. The client maps guest
+pixel coordinates through the letterboxed `object-fit: contain` thumbnail and
+renders a small pointer with click/wheel ripple feedback.
+
+This is not multi-pointer input: DSH CUA's own Windows provider injects input
+through one system pointer (`SendInput` or window messages), and the DSH
+animations maintain one `FeedbackPointer` per target window with a set of
+owner Session ids. True simultaneous independent pointers would need guest
+Windows touch/pointer injection or separate desktops and are explicitly out of
+scope here.
 
 ## Configuration
 

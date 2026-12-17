@@ -529,13 +529,14 @@ try {
 
   Check 'input send accepts pointer, click, text and combo in one call' {
     $r = Invoke-Vmbridge @('input', 'send', '--id', $script:screenVmId, '--move', '10,20',
-      '--click', 'left', '--text', 'hi', '--combo', 'ctrl+s')
+      '--click', 'left', '--double', '--text', 'hi', '--combo', 'ctrl+s')
     $kinds = @($r.json.data.events | ForEach-Object { $_.kind })
     $r.exit -eq 0 -and $r.json.data.accepted -eq $true -and $r.json.data.count -eq 4 -and
       ($kinds -contains 'move') -and ($kinds -contains 'click') -and
       ($kinds -contains 'text') -and ($kinds -contains 'combo') -and
       (($r.json.data.events | Where-Object { $_.kind -eq 'move' }).x -eq 10) -and
-      (($r.json.data.events | Where-Object { $_.kind -eq 'move' }).y -eq 20)
+      (($r.json.data.events | Where-Object { $_.kind -eq 'move' }).y -eq 20) -and
+      (($r.json.data.events | Where-Object { $_.kind -eq 'click' }).double -eq $true)
   }
 
   Check 'input send rejects a call with no action' {

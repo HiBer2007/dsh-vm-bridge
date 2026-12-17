@@ -20,7 +20,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startScreenshotStream } from './screenshot-stream.js'
 
-export const inject = ['tools', 'commands', 'sessionProjections', 'timer']
+export const inject = ['tools', 'commands', 'sessionProjections', 'timer', 'systemPrompt']
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const PROJECTION_KEY = 'vmBridge'
@@ -29,6 +29,13 @@ const DEFAULT_TIMEOUT_MS = 120_000
 const JANITOR_DEFAULT_MS = 5 * 60 * 1000
 const PURPOSE_MAX = 120
 const ACTIVITY_LIMIT = 20
+const POINTER_STAY_MS = 30_000
+const SYSTEM_PROMPT_NAME = 'vm-bridge:sandbox-first'
+const SYSTEM_PROMPT_ORDER = 550
+const SYSTEM_PROMPT_TEXT =
+  '优先在沙箱与虚拟机中进行测试与调试任务：先在隔离环境中复现、运行测试和调试，'
+  + '避免直接在宿主机上运行待测代码或修改宿主机环境。'
+  + '当前环境没有可用的沙箱或虚拟机时，先明确说明这一限制，再选择风险最低的替代方式。'
 
 // ---------------------------------------------------------------------------
 // Kernel invocation
@@ -672,6 +679,129 @@ function applyEvent(state, event) {
 }
 
 // ---------------------------------------------------------------------------
+// Virtual pointer feedback
+//
+// Borrowed from DSH's Computer Use animations: the feedback pointer is only a
+// visual hint, never an input device. One VM preview (like one CUA window) has
+// one pointer, and Session ids are owners that keep that pointer visible until
+// their turn ends or the 30 s stay expires. This preserves DSH's multi-session
+// visibility semantics without pretending the guest has multiple OS pointers.
+// ---------------------------------------------------------------------------
+
+function pointerGestureFromResult(result) {
+  if (!isRecord(result) || !Array.isArray(result.events)) return null
+  for (let index = result.events.length - 1; index >= 0; index -= 1) {
+    const event = result.events[index]
+    if (!isRecord(event) || !Number.isFinite(event.x) || !Number.isFinite(event.y)) continue
+    if (event.kind === 'move') {
+      return { x: event.x, y: event.y, gesture: { kind: 'move' } }
+    }
+    if (event.kind === 'click') {
+      return {
+        x: event.x,
+        y: event.y,
+        gesture: { kind: 'click', count: event.double === true ? 2 : 1 },
+      }
+    }
+    if (event.kind === 'wheel') {
+      return {
+        x: event.x,
+        y: event.y,
+        gesture: {
+          kind: 'wheel',
+          dx: Number.isFinite(event.dx) ? event.dx : 0,
+          dy: Number.isFinite(event.dy) ? event.dy : 0,
+        },
+      }
+    }
+  }
+  return null
+}
+
+function recordPointerFeedback(board, owner, vmId, result, now = Date.now()) {
+  if (!(board instanceof Map) || typeof owner !== 'string' || owner === ''
+      || typeof vmId !== 'string' || vmId === '') return null
+  const next = pointerGestureFromResult(result)
+  if (next === null) return null
+  const entry = board.get(vmId) ?? {
+    x: 0,
+    y: 0,
+    gesture: { kind: 'move' },
+    owners: new Map(),
+    updatedAt: 0,
+  }
+  entry.x = next.x
+  entry.y = next.y
+  entry.gesture = next.gesture
+  entry.updatedAt = now
+  entry.owners.set(owner, now + POINTER_STAY_MS)
+  board.set(vmId, entry)
+  return entry
+}
+
+function prunePointerFeedback(board, now = Date.now()) {
+  const changed = []
+  if (!(board instanceof Map)) return changed
+  for (const [vmId, entry] of board) {
+    let removed = false
+    for (const [owner, expiresAt] of entry.owners) {
+      if (expiresAt <= now) {
+        entry.owners.delete(owner)
+        removed = true
+      }
+    }
+    if (entry.owners.size === 0) {
+      board.delete(vmId)
+      changed.push(vmId)
+    } else if (removed) {
+      changed.push(vmId)
+    }
+  }
+  return changed
+}
+
+function clearPointerFeedbackOwner(board, owner, now = Date.now()) {
+  const changed = []
+  if (!(board instanceof Map) || typeof owner !== 'string' || owner === '') return changed
+  prunePointerFeedback(board, now)
+  for (const [vmId, entry] of board) {
+    if (!entry.owners.delete(owner)) continue
+    changed.push(vmId)
+    if (entry.owners.size === 0) board.delete(vmId)
+  }
+  return changed
+}
+
+function pointerFeedbackView(vmId, entry) {
+  const deadlines = [...entry.owners.values()]
+  return {
+    vm_id: vmId,
+    x: entry.x,
+    y: entry.y,
+    gesture: entry.gesture,
+    updated_at: entry.updatedAt,
+    expires_at: deadlines.length === 0 ? 0 : Math.max(...deadlines),
+  }
+}
+
+function listPointerFeedback(board, now = Date.now(), allowedVmIds) {
+  prunePointerFeedback(board, now)
+  if (!(board instanceof Map)) return []
+  const allowed = allowedVmIds instanceof Set ? allowedVmIds : null
+  const out = []
+  for (const [vmId, entry] of board) {
+    if (allowed !== null && !allowed.has(vmId)) continue
+    out.push(pointerFeedbackView(vmId, entry))
+  }
+  out.sort((a, b) => String(a.vm_id).localeCompare(String(b.vm_id)))
+  return out
+}
+
+function pointerFeedbackForVm(board, vmId, now = Date.now()) {
+  return listPointerFeedback(board, now, new Set([vmId]))[0] ?? null
+}
+
+// ---------------------------------------------------------------------------
 // Host entry
 // ---------------------------------------------------------------------------
 
@@ -683,6 +813,44 @@ export function apply(ctx, config = {}) {
     typeof config.janitorIntervalMs === 'number' ? config.janitorIntervalMs : JANITOR_DEFAULT_MS
 
   const baseOptions = { configDir, timeoutMs: DEFAULT_TIMEOUT_MS }
+  const pointerFeedback = new Map()
+  const pointerClients = new Map()
+
+  function broadcastPointer(vmId) {
+    const clients = pointerClients.get(vmId)
+    if (!clients || clients.size === 0) return
+    const pointer = pointerFeedbackForVm(pointerFeedback, vmId)
+    for (const client of clients) {
+      try {
+        client.send({ ok: true, type: 'pointer', vm: vmId, pointer })
+      } catch {
+        // A closed socket is removed by its own close listener.
+      }
+    }
+  }
+
+  function clearPointerOwners(owner) {
+    const changed = clearPointerFeedbackOwner(pointerFeedback, owner)
+    for (const vmId of changed) broadcastPointer(vmId)
+  }
+
+  // Mandatory sandbox-first policy. This is deliberately unconditional: there
+  // is no config switch and no per-session filter. The global section becomes
+  // part of every Agent's assembled system prompt. It stays active if the VM
+  // tools are later restricted, because the instruction must outlive any one
+  // tool registration. `complete` is intentionally not set: this is a policy
+  // section, not a replacement for the rest of the system prompt.
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: SYSTEM_PROMPT_NAME,
+        order: SYSTEM_PROMPT_ORDER,
+        text: SYSTEM_PROMPT_TEXT,
+        interpolate: false,
+        retirement: 'VM bridge 的沙箱与虚拟机优先指令不再生效。',
+      }),
+    'vm-bridge: mandatory sandbox-first system prompt',
+  )
 
   function kernelFor(session, tokens, options = {}) {
     if (kernelPath === undefined) {
@@ -748,7 +916,14 @@ export function apply(ctx, config = {}) {
         requirePurpose(args)
         const session = sessionOf(exec)
         const tokens = [...entry.command, ...paramsToArgv(args)]
-        return call(session, tokens)
+        const result = await call(session, tokens)
+        if (entry.name === 'vm_input_send') {
+          const vmId = typeof args.id === 'string' ? args.id : ''
+          if (recordPointerFeedback(pointerFeedback, session, vmId, result)) {
+            broadcastPointer(vmId)
+          }
+        }
+        return result
       })
 
     ctx.effect(
@@ -853,6 +1028,17 @@ export function apply(ctx, config = {}) {
     'vm-bridge: session projection',
   )
 
+  if (typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      if (event?.type === 'turn/end' && typeof session?.id === 'string') {
+        clearPointerOwners(session.id)
+      }
+    })
+    ctx.on('agent/disposed', info => {
+      if (typeof info?.agent?.id === 'string') clearPointerOwners(info.agent.id)
+    })
+  }
+
   // ---- commands --------------------------------------------------------
   // Command names are bare (`vm`, not `/vm`): the loader validates them against
   // /^[a-z][a-z0-9_-]*$/ and the UI adds the slash.
@@ -930,8 +1116,17 @@ export function apply(ctx, config = {}) {
                 ])
                 const presets = await call(session, ['preset', 'list', '--limit', '200'])
                 const grants = await call(session, ['auth', 'list', '--all', '--as-user'])
-                const audit = await call(session, ['audit', 'list', '--limit', '40'])
+                // The management panel shows the console-wide audit trail. Passing
+                // the panel's viewer session here would filter the kernel query to
+                // that synthetic id and hide every agent's records.
+                const audit = await call('', ['audit', 'list', '--limit', '40', '--as-user'])
                 const backends = await call(session, ['backend', 'list'])
+                const visibleVms = vms?.vms ?? []
+                const pointer_feedback = listPointerFeedback(
+                  pointerFeedback,
+                  Date.now(),
+                  new Set(visibleVms.map(vm => vm?.id).filter(id => typeof id === 'string')),
+                )
                 sendJson(response, 200, {
                   ok: true,
                   data: {
@@ -940,7 +1135,8 @@ export function apply(ctx, config = {}) {
                     sandbox_only: status?.sandbox_only === true,
                     token: status?.token ?? null,
                     vm_counts: status?.vm_counts ?? null,
-                    vms: vms?.vms ?? [],
+                    vms: visibleVms,
+                    pointer_feedback,
                     presets: presets?.presets ?? [],
                     grants: grants?.grants ?? [],
                     audit: audit?.records ?? [],
@@ -1060,8 +1256,26 @@ export function apply(ctx, config = {}) {
                 },
                 intervalMs: 700,
               })
+              let clients = pointerClients.get(vmId)
+              if (!clients) {
+                clients = new Set()
+                pointerClients.set(vmId, clients)
+              }
+              clients.add(handle)
+              const initialPointer = pointerFeedbackForVm(pointerFeedback, vmId)
+              if (initialPointer !== null) {
+                try {
+                  handle.send({ ok: true, type: 'pointer', vm: vmId, pointer: initialPointer })
+                } catch {
+                  // The capture pump will close a dead socket.
+                }
+              }
               socket.once('close', () => {
                 handle.close()
+                clients.delete(handle)
+                if (clients.size === 0 && pointerClients.get(vmId) === clients) {
+                  pointerClients.delete(vmId)
+                }
                 try {
                   fs.rmSync(tempFile, { force: true })
                 } catch {
@@ -1228,4 +1442,14 @@ export const __internals = {
   parseSetupPayload,
   buildSetupTokens,
   scrubSetupValue,
+  SYSTEM_PROMPT_NAME,
+  SYSTEM_PROMPT_ORDER,
+  SYSTEM_PROMPT_TEXT,
+  POINTER_STAY_MS,
+  pointerGestureFromResult,
+  recordPointerFeedback,
+  clearPointerFeedbackOwner,
+  prunePointerFeedback,
+  listPointerFeedback,
+  pointerFeedbackForVm,
 }

@@ -529,3 +529,34 @@ meta       (key, value)   /* 安装期后端选择、sandbox_only、schema 版�
 - 真实 Hyper-V/VMware guest 内的 `vmbr-agent` 端口转发、真实鼠标/键盘点击注入（只做验证与安全 no-op 测过）和计划任务注册分支。
 - Windows Sandbox 真机启动（本机家庭版无功能）；其无画面/键鼠/远程是平台边界而非占位。
 - VMware 预设子盘仍为独立 VMDK 拷贝（copied-disk），未改为 linked clone（保留为设计偏差/后续项）。
+
+### M8 续作：借鉴 DSH CUA animations 的虚拟反馈指针（2026-12-17）
+
+调研本机 DSH 0.3.0-rc.2 的 `dsh-cua`、`dsh-cua-windows`、`dsh-cua-animations`：
+Computer Use 的 Windows 输入是窗口消息（后台）或 `SendInput`（显式系统输入），
+始终是单个系统指针，没有 pointerId/多指针注入协议。看似“多指针”的动画是
+每个目标窗口一个 `FeedbackPointer`，Session id 作为 owner 集合决定它何时淡出；
+同一窗口的多个 owner 共享同一个指针，多个窗口可各自显示指针。共享桌面不预留，
+并发 Session 由调用方协调。
+
+据此只借鉴可核实的部分，为 vm-bridge 增加**纯视觉虚拟反馈指针**：
+
+- Host 在成功的 `vm_input_send`（move/click/wheel）后，从内核返回的 `events`
+  中取最后一个指针事件，记录 `vm_id/x/y/gesture/updated_at/expires_at`；
+  key/text/combo 不制造指针反馈。
+- 每个 VM 预览一份指针（等价于 DSH 的每窗口一个 FeedbackPointer）；调用
+  Session id 进入 owner 集合，多个 Session 可共享同一指针的可见期。新动作移动
+  指针并刷新 30 秒停留；`session/event` 的 `turn/end` 与 `agent/disposed`
+  只释放该 owner，仍有其他 owner 时保留。
+- `/vm-bridge/state` 增加 `pointer_feedback` 快照；已有截图 WebSocket 增加
+  `{ok:true,type:'pointer',vm,pointer}` 文本消息推送；`screenshot-stream.js`
+  的 handle 暴露 `send()` 复用同一帧通道。
+- Client 在 VM 缩略图上渲染 click-through 虚拟指针（不发输入），按 4:3
+  `object-fit:contain` 的 letterbox 计算 guest 像素到预览位置的映射；点击/滚轮
+  有环形反馈动画，`prefers-reduced-motion` 关闭动画；过期后由每秒的 now 重绘隐藏。
+- 顺手修复插件/MCP 传 `double_click` 时内核未把 `double` 当开关（原会被解析为
+  带值选项）的问题：`common_switch_names()` 加入 `double`，smoke 断言更新。
+
+验证：插件 Host/Render/WebSocket 测试 **33/33** 通过，新增纯函数 owner 生命周期、
+letterbox 坐标映射、handle 控制消息、真实 mock VM 输入→state pointer→turn/end
+清理检查；kernel `vmbridge` 重建。明确不是多独立指针/多点触摸注入。

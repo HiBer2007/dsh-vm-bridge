@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-vm-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
-  "description": "Unified virtual machine control for DeepSeek Harness: 20 session-scoped tools over the vmbridge kernel, plus a management UI.",
+  "description": "Unified virtual machine control for DeepSeek Harness: 20 session-scoped tools over the vmbridge kernel, a management UI, and an always-on sandbox-first system prompt.",
   "license": "LGPL-3.0-only",
   "repository": {
     "type": "git",

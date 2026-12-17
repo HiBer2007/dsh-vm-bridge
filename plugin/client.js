@@ -243,8 +243,16 @@ window.__ModuleLoader__.load({
 .dsvmb_body{flex:1;min-height:0;overflow:auto;padding:16px 24px 28px}
 .dsvmb_grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
 .dsvmb_card{border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);overflow:hidden;display:flex;flex-direction:column}
-.dsvmb_thumb{aspect-ratio:4/3;background:var(--dsw-alias-bg-layer-2);display:flex;align-items:center;justify-content:center;overflow:hidden}
+.dsvmb_thumb{position:relative;aspect-ratio:4/3;background:var(--dsw-alias-bg-layer-2);display:flex;align-items:center;justify-content:center;overflow:hidden}
 .dsvmb_thumb img{width:100%;height:100%;object-fit:contain;display:block}
+.dsvmb_pointer{position:absolute;z-index:2;width:0;height:0;pointer-events:none;transform:translate(-2px,-2px);opacity:.92}
+.dsvmb_pointerIcon{position:absolute;left:-2px;top:-2px;width:21px;height:21px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.5));animation:dsvmb_ptr_in .18s ease-out}
+.dsvmb_pointerRing{position:absolute;left:-13px;top:-13px;width:24px;height:24px;border-radius:50%;border:2px solid var(--dsw-alias-brand-primary,#3488ff);opacity:0;pointer-events:none}
+.dsvmb_pointer[data-gesture=click] .dsvmb_pointerRing,.dsvmb_pointer[data-gesture=wheel] .dsvmb_pointerRing{animation:dsvmb_ptr_ring .35s ease-out}
+.dsvmb_pointer[data-gesture=wheel] .dsvmb_pointerRing{border-style:dashed}
+@keyframes dsvmb_ptr_in{from{opacity:0;transform:scale(.8)}to{opacity:1;transform:scale(1)}}
+@keyframes dsvmb_ptr_ring{0%{opacity:.85;transform:scale(.35)}100%{opacity:0;transform:scale(1.1)}}
+@media (prefers-reduced-motion:reduce){.dsvmb_pointerIcon,.dsvmb_pointerRing{animation:none}}
 .dsvmb_thumbEmpty{color:var(--dsw-alias-label-tertiary);font-size:11px;padding:8px;text-align:center}
 .dsvmb_cardBody{padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-height:0}
 .dsvmb_name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -368,7 +376,7 @@ window.__ModuleLoader__.load({
     // Pushes live PNG frames while the VM is running. Until the first frame (or
     // when WebSocket is unavailable) the component falls back to the existing
     // authenticated single-image route.
-    function useScreenshotStream(vm, enabled) {
+    function useScreenshotStream(vm, enabled, onPointer) {
       const [frameUrl, setFrameUrl] = useState(null)
       useEffect(() => {
         setFrameUrl(null)
@@ -411,6 +419,8 @@ window.__ModuleLoader__.load({
                 if (message?.ok === false) {
                   fatal = true
                   try { socket.close() } catch { /* already closed */ }
+                } else if (message?.type === 'pointer' && typeof onPointer === 'function') {
+                  onPointer(message.pointer ?? null)
                 }
               } catch { /* not our control message */ }
               return
@@ -439,9 +449,34 @@ window.__ModuleLoader__.load({
           }
           clearObjectUrl()
         }
-      }, [vm.id, vm.owner_session, enabled])
+      }, [vm.id, vm.owner_session, enabled, onPointer])
       return enabled ? frameUrl : null
     }
+
+    // The thumbnail is a 4:3 box with `object-fit: contain`, so the VM frame
+    // can be letterboxed. Map guest pixel coordinates through that scale before
+    // positioning the feedback pointer (the pointer is not an input device).
+    function pointerOverlayPosition(pointer, imageSize, boxAspect = 4 / 3) {
+      if (!pointer || !imageSize) return null
+      const width = imageSize.width
+      const height = imageSize.height
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+      if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return null
+      if (pointer.x < 0 || pointer.y < 0 || pointer.x >= width || pointer.y >= height) return null
+      const imageAspect = width / height
+      if (!Number.isFinite(imageAspect) || imageAspect <= 0 || !Number.isFinite(boxAspect) || boxAspect <= 0) return null
+      let contentWidth = 1
+      let contentHeight = 1
+      if (imageAspect > boxAspect) contentHeight = boxAspect / imageAspect
+      else contentWidth = imageAspect / boxAspect
+      const offsetX = (1 - contentWidth) / 2
+      const offsetY = (1 - contentHeight) / 2
+      return {
+        left: (offsetX + (pointer.x / width) * contentWidth) * 100,
+        top: (offsetY + (pointer.y / height) * contentHeight) * 100,
+      }
+    }
+
     function formatSeconds(total) {
       if (typeof total !== 'number' || !Number.isFinite(total)) return '---'
       const clamped = Math.max(0, Math.round(total))
@@ -476,16 +511,66 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'dsvmb_dot', 'data-state': state ?? 'unknown' })
     }
 
-    function VmCard({ vm, t, busy, now, nonce, onAct, onCapture }) {
+    function VmCard({ vm, t, busy, now, nonce, backends, onAct, onCapture, pointerFeedback }) {
       const remaining = typeof vm.remaining_seconds === 'number' ? vm.remaining_seconds - (Date.now() - now) / 1000 : undefined
       const expired = vm.expired === true || (typeof remaining === 'number' && remaining <= 0)
-      const caps = vm.backend_capabilities ?? {}
+      // `vm list` intentionally omits per-VM capabilities to keep polling cheap.
+      // Fall back to the backend catalog already present in the state response
+      // so the card's screenshot/action affordances match the backend actually
+      // serving this VM. An explicit per-VM override still wins.
+      const backend = Array.isArray(backends) ? backends.find(entry => entry?.id === vm.backend) : undefined
+      const caps = vm.backend_capabilities ?? backend?.capabilities ?? {}
       const canCapture = caps.screenshot !== undefined && caps.screenshot !== 'none'
-      const liveFrame = useScreenshotStream(vm, canCapture && vm.state === 'running')
+      const [livePointer, setLivePointer] = useState(undefined)
+      const [imageSize, setImageSize] = useState(null)
+      const pointerStamp = pointerFeedback?.updated_at ?? 0
+      useEffect(() => { setLivePointer(undefined) }, [vm.id])
+      useEffect(() => {
+        setLivePointer(current => {
+          if (pointerFeedback && (current === undefined || current === null
+              || typeof current.updated_at !== 'number' || current.updated_at < pointerStamp)) {
+            return undefined
+          }
+          return current
+        })
+      }, [pointerStamp, pointerFeedback])
+      const liveFrame = useScreenshotStream(vm, canCapture && vm.state === 'running', setLivePointer)
+      const pointer = livePointer === undefined ? pointerFeedback : livePointer
+      const pointerPosition = pointer && pointer.expires_at > now
+        ? pointerOverlayPosition(pointer, imageSize)
+        : null
+      const pointerNode = pointerPosition === null ? null : h('span', {
+        key: `${pointer.updated_at}:${pointer.gesture?.kind ?? 'move'}`,
+        className: 'dsvmb_pointer',
+        'data-gesture': pointer.gesture?.kind ?? 'move',
+        'aria-hidden': 'true',
+        style: { left: `${pointerPosition.left}%`, top: `${pointerPosition.top}%` },
+      },
+      h('span', { className: 'dsvmb_pointerRing' }),
+      h('svg', { className: 'dsvmb_pointerIcon', viewBox: '0 0 24 24', focusable: 'false' },
+        h('path', {
+          d: 'M4 2 L4 19 L9 15 L12.8 22 L16 20.4 L12.2 13.8 L18.5 12.5 Z',
+          fill: 'var(--dsw-alias-brand-primary,#3488ff)',
+          stroke: '#fff',
+          strokeWidth: '1.3',
+          strokeLinejoin: 'round',
+        })))
       return h('article', { className: 'dsvmb_card' },
         h('div', { className: 'dsvmb_thumb' },
           canCapture
-            ? h('img', { src: liveFrame ?? screenshotUrl(vm, nonce), alt: vm.name, loading: 'lazy' })
+            ? h(React.Fragment, null,
+                h('img', {
+                  src: liveFrame ?? screenshotUrl(vm, nonce),
+                  alt: vm.name,
+                  loading: 'lazy',
+                  onLoad: event => {
+                    const target = event?.currentTarget
+                    if (target && target.naturalWidth > 0 && target.naturalHeight > 0) {
+                      setImageSize({ width: target.naturalWidth, height: target.naturalHeight })
+                    }
+                  },
+                }),
+                pointerNode)
             : h('div', { className: 'dsvmb_thumbEmpty' }, t('note.screenshot_unavailable'))),
         h('div', { className: 'dsvmb_cardBody' },
           h('div', { className: 'dsvmb_name', title: vm.name }, vm.name),
@@ -1028,6 +1113,7 @@ window.__ModuleLoader__.load({
       }, [refresh])
 
       const vms = Array.isArray(data?.vms) ? data.vms : []
+      const pointerList = Array.isArray(data?.pointer_feedback) ? data.pointer_feedback : []
       const presets = Array.isArray(data?.presets) ? data.presets : []
       const grants = Array.isArray(data?.grants) ? data.grants : []
       const records = Array.isArray(data?.audit) ? data.audit : []
@@ -1045,8 +1131,10 @@ window.__ModuleLoader__.load({
                   busy,
                   now,
                   nonce,
+                  backends: data?.backends,
                   onAct: act,
                   onCapture: capture,
+                  pointerFeedback: pointerList.find(item => item?.vm_id === vm.id) ?? null,
                 })))
         }
         if (tab === 'list') return h(VmTable, { vms, t, busy, now, onAct: act })
@@ -1094,6 +1182,7 @@ window.__ModuleLoader__.load({
         GrantsTab,
         AuditTab,
         VmMark,
+        pointerOverlayPosition,
         formatSeconds,
         formatBytes,
         TABS,

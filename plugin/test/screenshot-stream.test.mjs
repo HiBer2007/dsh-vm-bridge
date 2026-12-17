@@ -94,3 +94,41 @@ test('screenshot stream: capture errors become an error text frame', async () =>
     await new Promise(resolve => server.close(resolve))
   }
 })
+
+test('screenshot stream: the handle sends pointer control messages', async () => {
+  let handle
+  const server = http.createServer((_request, response) => response.end())
+  server.on('upgrade', (request, socket, head) => {
+    handle = startScreenshotStream({
+      req: request,
+      socket,
+      head,
+      capture: () => new Promise(() => {}),
+      intervalMs: 10,
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const client = new WebSocket(`ws://127.0.0.1:${port}/stream`)
+    const pointer = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no pointer control message')), 5000)
+      client.onmessage = event => {
+        if (typeof event.data !== 'string') return
+        const message = JSON.parse(event.data)
+        if (message.type === 'ready') {
+          handle.send({ ok: true, type: 'pointer', vm: 'vm-1', pointer: null })
+        } else if (message.type === 'pointer') {
+          clearTimeout(timer)
+          resolve(message)
+        }
+      }
+      client.onerror = () => {}
+    })
+    assert.deepEqual(pointer, { ok: true, type: 'pointer', vm: 'vm-1', pointer: null })
+    client.close()
+  } finally {
+    handle?.close()
+    await new Promise(resolve => server.close(resolve))
+  }
+})

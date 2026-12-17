@@ -19,6 +19,11 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
   matrix with a setup wizard, grants, and audit records.
 - **Live previews** over a cookie-authenticated WebSocket that pushes PNG frames;
   the single-image HTTP route remains as fallback.
+- **Virtual pointer feedback** on each VM preview: after `vm_input_send` moves,
+  clicks or wheels, a pointer shows the guest pixel position (mapped through the
+  letterboxed preview), with Session-id ownership and a 30-second stay. This is
+  a DSH CUA animations-style visual hint only; input still uses one backend or
+  guest-agent pointer.
 - **Backend setup wizard** in the Backend tab. It can select a backend, enter
   remote settings (PVE endpoint/token/node/storage/bridge/insecure, Hyper-V
   endpoint, QEMU/VMware/VirtualBox endpoints) and submit them through the
@@ -28,6 +33,10 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
   doing without extra round trips.
 - **Delegate elevation** through the harness shell when the host provides it;
   otherwise `uac-self` remains available.
+- **Always-on system prompt**: every Agent receives the unconditional
+  `vm-bridge:sandbox-first` system section, which says to prefer sandboxes and
+  virtual machines for testing and debugging. It is a hard dependency with no
+  configuration switch, and remains active independently of the VM tools.
 
 ## Backends
 

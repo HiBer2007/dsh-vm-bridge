@@ -42,6 +42,7 @@ const {
   GrantsTab,
   AuditTab,
   VmMark,
+  pointerOverlayPosition,
   formatSeconds,
   formatBytes,
   TABS,
@@ -81,6 +82,19 @@ test('the module registers the panel contract', () => {
   assert.deepEqual(TABS, ['monitor', 'list', 'presets', 'backend', 'grants', 'audit'])
   assert.equal(typeof client.apply, 'function')
   assert.equal(typeof client.__internals.VmsPanel, 'function')
+})
+
+test('virtual pointer coordinates follow the letterboxed thumbnail', () => {
+  const image = { width: 1920, height: 1080 }
+  assert.deepEqual(pointerOverlayPosition({ x: 960, y: 540 }, image), { left: 50, top: 50 })
+  const topLeft = pointerOverlayPosition({ x: 0, y: 0 }, image)
+  assert.equal(topLeft.left, 0)
+  assert.equal(topLeft.top, 12.5)
+  assert.equal(pointerOverlayPosition({ x: 1920, y: 0 }, image), null)
+  assert.equal(pointerOverlayPosition({ x: 1, y: 1 }, { width: 0, height: 0 }), null)
+  const tall = pointerOverlayPosition({ x: 0, y: 0 }, { width: 600, height: 900 })
+  assert.equal(tall.left, 25)
+  assert.equal(tall.top, 0)
 })
 
 test('the mark renders as a themed svg', () => {
@@ -141,6 +155,28 @@ test('a backend without a screen says so instead of showing an image', () => {
   )
   assert.match(markup, /note\.screenshot_unavailable/)
   assert.doesNotMatch(markup, /<img/)
+})
+
+test('a VM without explicit capabilities falls back to the backend catalog', () => {
+  // `vm list` omits backend_capabilities; the live state response carries them
+  // under `backends` instead. The card must still offer capture and render an
+  // image for a screen-capable backend.
+  const markup = renderToStaticMarkup(
+    React.createElement(VmCard, {
+      vm: sandboxVm({ backend_capabilities: undefined }),
+      backends: [{ id: 'mock', capabilities: { screenshot: 'full', input: 'full' } }],
+      t,
+      busy: '',
+      now,
+      nonce: 1,
+      onAct: () => {},
+      onCapture: () => {},
+    }),
+  )
+  assert.match(markup, /<img/)
+  assert.match(markup, /\/vm-bridge\/screenshot/)
+  assert.match(markup, /action\.capture/)
+  assert.doesNotMatch(markup, /note\.screenshot_unavailable/)
 })
 
 test('a persistent VM has no expiry label', () => {
