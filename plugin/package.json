@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-vm-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Create and drive virtual machines from DeepSeek Harness: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with preset disks, sandbox expiry, a live screen preview and a management panel.",
+  "description": "Create and drive virtual machines from DeepSeek Harness: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with preset disks, sandbox expiry, session-level live consoles, a right-side status panel and per-session or per-operation backend selection.",
   "license": "LGPL-3.0-only",
   "repository": {
     "type": "git",

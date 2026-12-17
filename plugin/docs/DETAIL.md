@@ -9,17 +9,23 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
 
 ## What it provides
 
-- **20 `vm_*` tools** for create/list/get/start/stop/shutdown/pause/resume/delete/
+- **23 `vm_*` tools** for create/list/get/start/stop/shutdown/pause/resume/delete/
   configure, screen capture, input injection, remote connection info, preset
-  query/register/remove, backend status, audit, grants and privilege elevation.
-  Every call requires a short `purpose` that is shown in the tool card and
-  written to the audit trail.
+  query/register/remove, backend status and per-session backend choice, audit,
+  grants and privilege elevation. Every call requires a short `purpose` that is
+  shown in the tool card and written to the audit trail.
 - **Management panel** (left sidebar, six tabs): an overview with live previews,
   sandbox countdowns and a pointer hint, the machine list, a read-only preset
   catalogue, backend cards with a setup form, shared access across sessions, and
   the activity log.
 - **Live previews** over a cookie-authenticated WebSocket that pushes PNG frames;
   the single-image HTTP route remains as fallback.
+- **Session-level consoles** sharing one session-scoped store: a large top
+  conversation view with live screen, power/capture/delete controls and direct
+  mouse or text/key input; a right-sidebar tab with status, preview and quick
+  actions; a header `running/total` button; and three compact monitors in the
+  chat Environment popover (machines, running machines, session backend).
+  Clicking an Environment row opens the right-sidebar status tab.
 - **Virtual pointer feedback** on each VM preview: after `vm_input_send` moves,
   clicks or wheels, a pointer shows the guest pixel position (mapped through the
   letterboxed preview), with Session-id ownership and a 30-second stay. This is
@@ -30,8 +36,17 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
   endpoint, QEMU/VMware/VirtualBox endpoints) and submit them through the
   authenticated Host route. Tokens are password fields, never echoed or returned
   by the route, and are stored by the kernel in its DPAPI credential store.
+- **Per-session and per-operation backend selection.** A Session can choose its
+  own default with `backend use <id>` / `vm_backend_use` (and clear it with
+  `--clear`/`clear`). Resolution order is explicit operation override → Session
+  default → global default → built-in default. The session console shows the
+  source and lets the user return to the global default; VMs remember the
+  backend that created them, so changing a default does not move existing VMs.
 - **Sandbox janitor** and **session projection** for showing what the agent is
   doing without extra round trips.
+- **Backend extension entry points** (`vm_backend_operations`,
+  `vm_backend_call`): list and run extra operations supplied by a dynamically
+  loaded native backend without changing this plugin.
 - **Delegate elevation** through the harness shell when the host provides it;
   otherwise `uac-self` remains available.
 - **Always-on system prompt**: every Agent receives the unconditional
@@ -89,3 +104,8 @@ The repository's kernel tests include unit tests for the tool/CLI contract,
 real VMware/QEMU/VirtualBox smoke tests, a fake PVE API + WebSocket VNC server,
 guest-agent smoke tests, and plugin Host/React rendering tests. The plugin Host
 test also checks that its tool table matches the kernel MCP catalogue.
+
+On 2026-12-17 the new session GUIs were exercised in the running DSH desktop
+with temporary mock VMs: opening the top view, live preview, right-sidebar
+pause/resume, following the global default, mouse/text input, the header count
+and the Environment monitors. The original kernel state was restored afterwards.

@@ -15,7 +15,7 @@ plan; this file documents how to build, run and test what exists today.
 | M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
 | M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
 | M3 | screen capture and input injection: RFB 3.8 client, in-process test RFB server, PNG via WIC | **done** |
-| M4 | `vmbridge mcp` stdio server: 20 tools, purpose enforcement, session scoping | **done** |
+| M4 | `vmbridge mcp` stdio server: 21 tools, purpose enforcement, session scoping | **done** |
 | M5 | DSH plugin host half (tools, projections, delegate elevation) | **done** |
 | M6 | DSH plugin client half (six-tab panel, sidebar, i18n, render tests) | **done** |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **done** — all seven backends implemented; VMware/QEMU/VirtualBox tested on real installations, PVE tested against a fake HTTPS API + VNC-over-WebSocket server, Hyper-V untested on a Home host without `vmms` |
@@ -79,6 +79,7 @@ CTest also runs these integration tests (each real-backend test exits 0 with
 | `mcp_client` | real stdio MCP client round-trip |
 | `agent_smoke` | standalone `vmbr-agent`: auth, /health, /exec, /upload + /download, /screen, /input validation, concurrency |
 | `agent_host_smoke` | host agent client: DPAPI token, per-VM endpoint, guest info/exec/upload/download, agent-preferred screenshot, unsupported-key refusal |
+| `extension_smoke` | dynamically loaded `vmbridge-backend-example.dll`: discovery, operation manifest, `example.echo`/`example.stats`, error paths, VM lifecycle through the extension |
 
 `qemu_real_smoke` auto-detects `VMBRIDGE_QEMU_DIR`, `C:\msys64\ucrt64\bin`,
 `C:\msys64\mingw64\bin`, `C:\Program Files\qemu` and `PATH`. `pve_fake_smoke`
@@ -95,6 +96,7 @@ vmbridge setup --backend <id> [--sandbox-only] [--endpoint <url>] [--max-ttl-hou
                [--import-storage <PVE storage with Import content>]
                [--guest-agent <url>] [--guest-agent-token <token>]
 vmbridge backend list|status|test [--backend <id>] [--available-only]
+vmbridge backend use <id> [--backend <id>] | vmbridge backend use --clear
 vmbridge privilege status | elevate --mode uac-self --op-ref <ref> | grant-group [--dry-run]
 vmbridge vm create --name <n> [--disposition sandbox|persistent] [--expire-at <iso|+2h>]
                      [--preset ns:name] [--cpu N] [--mem MB] [--disk GB] [--iso <p>]
@@ -193,6 +195,19 @@ vmbridge auth revoke --id <grant-id>
 * `--until` accepts an ISO-8601 UTC instant or a relative duration; expired grants
   stop working immediately and are purged by the janitor.
 
+### Per-session default backend
+
+`vmbridge backend use <id>` (or `--backend <id>`) stores a default backend for
+the calling Session (`--session` / `VMBRIDGE_SESSION`); `backend use --clear`
+removes it. Resolution for every backend-aware operation is: explicit operation
+override (for example `vm create --backend <id>`, or the `backend` argument of
+the `vm_create` tool) → Session default → global `setup` choice → built-in
+default. A VM records the backend that created it, so changing a default never
+moves or hides existing VMs. `status`, `backend list` and `backend status`
+report the effective backend together with its source and the global/Session
+values. This choice is persisted in kernel state, so CLI, MCP and DSH plugin
+calls in one Session reuse it while another Session keeps its own.
+
 ## MCP server (M4)
 
 `vmbridge mcp` speaks MCP over stdin/stdout, newline-delimited JSON-RPC 2.0. It
@@ -204,7 +219,7 @@ privilege gate therefore behave identically on both channels.
 | Method | Behaviour |
 |---|---|
 | `initialize` | Echoes a supported `protocolVersion` (2025-06-18, 2025-03-26, 2024-11-05) or the newest one, advertises `capabilities.tools` |
-| `tools/list` | The 20 `vm_*` tools with JSON Schemas |
+| `tools/list` | The 21 `vm_*` tools with JSON Schemas |
 | `tools/call` | Runs the tool; failures come back as `isError: true` with a JSON payload carrying `error.code` |
 | `ping` | Empty result |
 | `resources/list`, `prompts/list` | Empty lists (probing clients stay happy) |
@@ -705,6 +720,38 @@ src/core/      paths, i18n, privilege gate, store, session scoping, backend regi
 src/backends/  mock, hyperv, vmware, virtualbox, pve, qemu, windows-sandbox, shared vnc/rfb helpers
 src/agent/     vmbr-agent guest HTTP service + host-side agent client (client.cpp)
 src/cli/       command dispatch and the JSON envelope
+src/platform/  OS seam: shared-library loading (win/posix implementations)
+include/       public C ABI headers (vmbridge/backend_plugin.h)
+extensions/    reference dynamically loaded backend
 tests/         doctest suites, CLI smoke, fake-QEMU + fake-PVE servers, real VMware/QEMU/VirtualBox smokes, agent smokes
 third_party/   nlohmann/json 3.11.3, doctest 2.4.11, SQLite 3.55.0 (vendored)
 ```
+
+## Backend extensions and platform layers
+
+The kernel now has a stable native backend extension boundary: a shared library
+exports `vmb_backend_entry` (see `include/vmbridge/backend_plugin.h`) and is
+discovered from `<exe_dir>/backends/` (or `VMBRIDGE_BACKEND_DIR`). A loaded
+extension is wrapped as a normal `Backend`; `backend list/status` reports
+`origin: "extension"`, `origin: "builtin"` for the seven compiled backends and
+any `extension_diagnostics`. Example:
+
+```
+vmbridge backend operations [--backend example]
+vmbridge backend call example example.echo --args '{"text":"hello"}'
+```
+
+The same generic entry points are available as MCP/plugin tools
+`vm_backend_operations` and `vm_backend_call`; custom operations are not
+hard-coded in any of the three channels. The complete ABI, JSON operation
+contract, security boundary, sample extension and platform-layer design are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+For build layering, the CMake targets are `vmb_core_objects` (platform-neutral
+domain and extension host, no OS headers), `vmb_platform_win` (Windows
+execution layer: process, WinHTTP, DPAPI, WIC, native backends, CLI/MCP server
+wiring, shared-library loader) and the `vmb_core` interface target that
+composes them. `src/platform/platform.hpp` is the only OS seam used by the
+portable core; a POSIX loader exists and the remaining platform supply can be
+replaced without touching the extension ABI. Windows is still the only
+fully-linked platform implementation today.

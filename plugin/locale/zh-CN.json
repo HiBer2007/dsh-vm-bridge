@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "虚拟机",
-    "description": "创建并操控虚拟机：支持 Hyper-V、VMware、VirtualBox、QEMU、Proxmox VE 与 Windows 沙盒；提供沙箱到期自动清理、预设磁盘、实时画面预览，以及可直接交给助手使用的整套工具。",
+    "description": "创建并操控虚拟机：支持 Hyper-V、VMware、VirtualBox、QEMU、Proxmox VE 与 Windows 沙盒；会话内可看实时大画面、在右侧查看状态与预览，并可按会话或逐次操作选择后端。",
     "detail": "docs/DETAIL.md"
   }
 }

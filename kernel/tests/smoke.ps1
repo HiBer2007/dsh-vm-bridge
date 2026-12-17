@@ -79,6 +79,50 @@ try {
       $r.json.data.sandbox_only -eq $false
   }
 
+  # ---- per-session and per-operation backend selection --------------------
+  Check 'backend use isolates a session default from other sessions' {
+    $use = Invoke-Vmbridge @('backend', 'use', '--backend', 'hyperv', '--session', 'smoke-backend-a')
+    $a = Invoke-Vmbridge @('status', '--session', 'smoke-backend-a')
+    $b = Invoke-Vmbridge @('status', '--session', 'smoke-backend-b')
+    $aList = Invoke-Vmbridge @('backend', 'list', '--session', 'smoke-backend-a')
+    $bList = Invoke-Vmbridge @('backend', 'list', '--session', 'smoke-backend-b')
+    $use.exit -eq 0 -and $use.json.data.active_backend -eq 'hyperv' -and
+      $use.json.data.source -eq 'session' -and
+      $a.json.data.active_backend.id -eq 'hyperv' -and
+      $a.json.data.active_backend_source -eq 'session' -and
+      $a.json.data.session_backend -eq 'hyperv' -and
+      $a.json.data.global_backend -eq 'mock' -and
+      $b.json.data.active_backend.id -eq 'mock' -and
+      $b.json.data.active_backend_source -eq 'global' -and
+      $null -eq $b.json.data.session_backend -and
+      $aList.json.data.active -eq 'hyperv' -and $bList.json.data.active -eq 'mock'
+  }
+
+  Check 'one session can override its default backend for one VM' {
+    $created = Invoke-Vmbridge @('vm', 'create', '--name', 'smoke-backend-override',
+      '--disposition', 'persistent', '--backend', 'mock', '--session', 'smoke-backend-a',
+      '--purpose', 'verify per-operation backend override')
+    $got = Invoke-Vmbridge @('vm', 'get', $created.json.data.id, '--session', 'smoke-backend-a')
+    $other = Invoke-Vmbridge @('vm', 'create', '--name', 'smoke-backend-default',
+      '--disposition', 'persistent', '--session', 'smoke-backend-b',
+      '--purpose', 'verify another session uses the global default')
+    $created.exit -eq 0 -and $created.json.data.backend -eq 'mock' -and
+      $got.exit -eq 0 -and $got.json.data.backend -eq 'mock' -and
+      $other.exit -eq 0 -and $other.json.data.backend -eq 'mock' -and
+      $created.json.data.owner_session -eq 'smoke-backend-a' -and
+      $other.json.data.owner_session -eq 'smoke-backend-b'
+  }
+
+  Check 'backend use --clear restores the global default for that session' {
+    $clear = Invoke-Vmbridge @('backend', 'use', '--clear', '--session', 'smoke-backend-a')
+    $status = Invoke-Vmbridge @('status', '--session', 'smoke-backend-a')
+    $clear.exit -eq 0 -and $clear.json.data.cleared -eq $true -and
+      $clear.json.data.source -eq 'global' -and
+      $clear.json.data.active_backend -eq 'mock' -and
+      $status.json.data.active_backend.id -eq 'mock' -and
+      $status.json.data.active_backend_source -eq 'global'
+  }
+
   # ---- vm lifecycle -------------------------------------------------------
   $createdId = $null
 

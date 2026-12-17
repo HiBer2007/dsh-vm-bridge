@@ -3,7 +3,7 @@
 //
 // Host-half tests for @local/dsh-vm-bridge. Two kinds of check:
 //
-//   * registrations against a fake ctx — 20 tools, mandatory purpose, projection,
+//   * registrations against a fake ctx — 23 tools, mandatory purpose, projection,
 //     commands, and the delegate route's shell replay;
 //   * drift against the live kernel — the harness tool table must match the
 //     kernel's own MCP catalog, and a real tool call must reach the mock backend.
@@ -174,7 +174,7 @@ function authorizedPlugin(overrides = {}) {
 
 test('registers exactly the kernel tool set with mandatory purposes', () => {
   const state = applyPlugin()
-  assert.equal(state.tools.length, 20)
+  assert.equal(state.tools.length, 23)
 
   const names = new Set()
   for (const definition of state.tools) {
@@ -426,6 +426,222 @@ test('a tool call reaches the mock backend and is audited', async () => {
   }
 })
 
+test('session backend selection and live input payloads are validated strictly', () => {
+  assert.deepEqual(
+    __internals.parseBackendUsePayload({ session: ' session-a ', backend: ' hyperv ' }),
+    { ok: true, session: 'session-a', clear: false, backend: 'hyperv' },
+  )
+  assert.deepEqual(
+    __internals.parseBackendUsePayload({ session: 'session-a', clear: true }),
+    { ok: true, session: 'session-a', clear: true, backend: '' },
+  )
+  for (const bad of [
+    null,
+    {},
+    { session: 'session-a' },
+    { session: 'session-a', backend: 'mock;whoami' },
+    { session: 'session-a', backend: 'mock', clear: true },
+    { session: 'bad\nsession', backend: 'mock' },
+  ]) {
+    assert.equal(__internals.parseBackendUsePayload(bad).ok, false)
+  }
+
+  const pointer = __internals.parseUiInput({
+    move: '12,34',
+    click: 'left',
+    double_click: true,
+    text: 'hello',
+  })
+  assert.deepEqual(pointer, {
+    ok: true,
+    tokens: ['--move', '12,34', '--click', 'left', '--double', '--text', 'hello'],
+  })
+  assert.deepEqual(
+    __internals.parseUiInput({ wheel: '0,-3', key: 'Escape', combo: 'ctrl+c' }),
+    { ok: true, tokens: ['--wheel', '0,-3', '--key', 'Escape', '--combo', 'ctrl+c'] },
+  )
+  for (const bad of [
+    null,
+    {},
+    { double_click: true },
+    { click: 'sideways' },
+    { move: '12,34; calc' },
+    { wheel: '∞,0' },
+    { text: '中文' },
+    { key: 'x;whoami' },
+  ]) {
+    assert.equal(__internals.parseUiInput(bad).ok, false)
+  }
+})
+
+test('session-scoped state and actions isolate backends and support live input', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'vmbridge-session-ui-'))
+  try {
+    const setup = spawnSync(KERNEL, ['setup', '--backend', 'mock'], {
+      env: { ...process.env, VMBRIDGE_HOME: home },
+      encoding: 'utf8',
+    })
+    assert.equal(setup.status, 0)
+
+    const state = authorizedPlugin({ configDir: home })
+    const byName = new Map(state.tools.map(definition => [definition.name, definition]))
+    const execA = { agent: { session: { id: 'session-a' } } }
+    const execB = { agent: { session: { id: 'session-b' } } }
+
+    const useA = await byName.get('vm_backend_use').execute(
+      { backend: 'hyperv', purpose: 'use a session-specific default' },
+      execA,
+    )
+    assert.equal(useA.active_backend, 'hyperv')
+    assert.equal(useA.source, 'session')
+    assert.equal(useA.global_backend, 'mock')
+
+    const statusA = await byName.get('vm_backend_status').execute(
+      { purpose: 'check session A default' },
+      execA,
+    )
+    assert.equal(statusA.id, 'hyperv')
+    assert.equal(statusA.active, true)
+    assert.equal(statusA.source, 'session')
+    const statusB = await byName.get('vm_backend_status').execute(
+      { purpose: 'check session B default' },
+      execB,
+    )
+    assert.equal(statusB.id, 'mock')
+    assert.equal(statusB.active, true)
+    assert.equal(statusB.source, 'global')
+
+    // Session A's default is hyperv, but one operation can use mock. Session B
+    // keeps the global mock default throughout.
+    const vmForA = await byName.get('vm_create').execute(
+      {
+        name: 'session-a-vm',
+        disposition: 'persistent',
+        backend: 'mock',
+        purpose: 'override the session backend for this create',
+      },
+      execA,
+    )
+    assert.equal(vmForA.backend, 'mock')
+    assert.equal(vmForA.owner_session, 'session-a')
+    await byName.get('vm_start').execute({ id: vmForA.id, purpose: 'run for live input' }, execA)
+    const vmForB = await byName.get('vm_create').execute(
+      { name: 'session-b-vm', disposition: 'persistent', purpose: 'use global default' },
+      execB,
+    )
+    assert.equal(vmForB.backend, 'mock')
+    assert.equal(vmForB.owner_session, 'session-b')
+
+    const stateForA = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=session-a',
+      body: '',
+    })
+    const dataA = stateForA.json().data
+    assert.equal(dataA.session, 'session-a')
+    assert.equal(dataA.backend.id, 'hyperv')
+    assert.equal(dataA.backend_source, 'session')
+    assert.equal(dataA.global_backend, 'mock')
+    assert.equal(dataA.session_backend, 'hyperv')
+    assert.deepEqual(dataA.session_vms.map(vm => vm.id), [vmForA.id])
+    assert.ok(dataA.vms.some(vm => vm.id === vmForB.id), 'console inventory keeps all VMs')
+
+    const compactA = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=session-a&compact=1',
+      body: '',
+    })
+    const compactData = compactA.json().data
+    assert.equal(compactData.backend.id, 'hyperv')
+    assert.equal(compactData.backend_source, 'session')
+    assert.deepEqual(compactData.session_vms.map(vm => vm.id), [vmForA.id])
+    assert.deepEqual(compactData.vms, [])
+    assert.deepEqual(compactData.presets, [])
+    assert.deepEqual(compactData.grants, [])
+    assert.deepEqual(compactData.audit, [])
+    assert.ok(compactData.backends.length > 0)
+
+    const input = await invokeRoute(state, '/vm-bridge/action', {
+      method: 'POST',
+      url: '/vm-bridge/action',
+      body: JSON.stringify({
+        session: 'session-a',
+        id: vmForA.id,
+        action: 'input',
+        input: { move: '12,34', click: 'left' },
+      }),
+    })
+    assert.equal(input.statusCode, 200)
+    assert.equal(input.json().ok, true)
+    assert.equal(input.json().data.accepted, true)
+
+    const afterInput = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=session-a',
+      body: '',
+    })
+    const pointer = afterInput.json().data.pointer_feedback.find(item => item.vm_id === vmForA.id)
+    assert.equal(pointer.x, 12)
+    assert.equal(pointer.y, 34)
+    assert.deepEqual(pointer.gesture, { kind: 'click', count: 1 })
+
+    const badInput = await invokeRoute(state, '/vm-bridge/action', {
+      method: 'POST',
+      url: '/vm-bridge/action',
+      body: JSON.stringify({
+        session: 'session-a',
+        id: vmForA.id,
+        action: 'input',
+        input: { move: '12,34; calc' },
+      }),
+    })
+    assert.equal(badInput.statusCode, 400)
+    assert.equal(badInput.json().error.code, 'INVALID_ARGUMENT')
+
+    const clearA = await invokeRoute(state, '/vm-bridge/backend/use', {
+      method: 'POST',
+      url: '/vm-bridge/backend/use',
+      body: JSON.stringify({ session: 'session-a', clear: true }),
+    })
+    assert.equal(clearA.statusCode, 200)
+    assert.equal(clearA.json().ok, true)
+    assert.equal(clearA.json().data.source, 'global')
+    assert.equal(clearA.json().data.active_backend, 'mock')
+    assert.equal(clearA.json().data.session_backend, null)
+
+    const chooseA = await invokeRoute(state, '/vm-bridge/backend/use', {
+      method: 'POST',
+      url: '/vm-bridge/backend/use',
+      body: JSON.stringify({ session: 'session-a', backend: 'hyperv' }),
+    })
+    assert.equal(chooseA.json().data.source, 'session')
+    assert.equal(chooseA.json().data.active_backend, 'hyperv')
+    const afterChoose = await invokeRoute(state, '/vm-bridge/state', {
+      method: 'GET',
+      url: '/vm-bridge/state?session=session-a',
+      body: '',
+    })
+    assert.equal(afterChoose.json().data.backend.id, 'hyperv')
+    assert.equal(afterChoose.json().data.backend_source, 'session')
+
+    const badBackend = await invokeRoute(state, '/vm-bridge/backend/use', {
+      method: 'POST',
+      url: '/vm-bridge/backend/use',
+      body: JSON.stringify({ session: 'session-a', backend: 'mock;whoami' }),
+    })
+    assert.equal(badBackend.statusCode, 400)
+    assert.equal(badBackend.json().error.code, 'INVALID_ARGUMENT')
+    const wrongMethod = await invokeRoute(state, '/vm-bridge/backend/use', {
+      method: 'GET',
+      url: '/vm-bridge/backend/use',
+      body: '',
+    })
+    assert.equal(wrongMethod.statusCode, 405)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('delegate elevation reports a clear failure without a shell executor', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'vmbridge-delegate-'))
   try {
@@ -456,6 +672,7 @@ test('commands and routes are registered', () => {
   assert.deepEqual(paths.sort(), [
     '/vm-bridge/action',
     '/vm-bridge/backend/setup',
+    '/vm-bridge/backend/use',
     '/vm-bridge/screenshot',
     '/vm-bridge/state',
   ])

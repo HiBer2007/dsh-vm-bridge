@@ -182,7 +182,7 @@ const std::vector<ToolSpec>& catalog() {
                  {"tags", Json{{"type", "array"}, {"items", Json{{"type", "string"}}}}},
                  {"backend", Json{{"type", "string"},
                                   {"description",
-                                   "Override the active backend for this VM."}}},
+                                   "Override this session's default backend for this VM."}}},
                  {"start", Json{{"type", "boolean"},
                                 {"description", "Start the VM right after creating it."}}},
                  {"extra", Json{{"type", "object"},
@@ -206,6 +206,8 @@ const std::vector<ToolSpec>& catalog() {
             Json{{"owner", Json{{"type", "string"},
                                 {"description", "`mine` (default), `all`, or a session id."}}},
                  {"state", Json{{"type", "string"}}},
+                 {"backend", Json{{"type", "string"},
+                                  {"description", "Only machines using this backend."}}},
                  {"disposition", Json{{"type", "string"},
                                       {"enum", Json::array({"sandbox", "persistent"})}}},
                  {"tag", Json{{"type", "string"}}},
@@ -442,14 +444,58 @@ const std::vector<ToolSpec>& catalog() {
 
     // ---- diagnostics -----------------------------------------------------
     tools.push_back(cli_tool(
+        "vm_backend_use",
+        "Choose the default backend for subsequent operations in this session, or clear "
+        "the session override to follow the global default. A single operation or VM can "
+        "still select another backend explicitly (for example vm_create.backend).",
+        schema_with(
+            Json{{"backend", Json{{"type", "string"},
+                                  {"description", "Backend id to use for this session."}}},
+                 {"clear", Json{{"type", "boolean"},
+                                {"description",
+                                 "Drop this session's override and follow the global default."}}},
+                 {"purpose", purpose_property()}},
+            Json::array({"purpose"})),
+        {"backend", "use"}));
+
+    tools.push_back(cli_tool(
         "vm_backend_status",
-        "Report the active backend, its availability, capability matrix and required "
-        "privileges.",
+        "Report this session's effective backend (or the requested one), its availability, "
+        "capability matrix, required privileges and selection source.",
         schema_with(Json{{"backend", Json{{"type", "string"},
                                           {"description", "Inspect this backend instead."}}},
                          {"purpose", purpose_property()}},
                     Json::array({"purpose"})),
         {"backend", "status"}));
+
+    tools.push_back(cli_tool(
+        "vm_backend_operations",
+        "List the extra operations a backend extension provides, such as a "
+        "backend-specific command. Built-in backends keep their normal machine commands.",
+        schema_with(
+            Json{{"backend", Json{{"type", "string"},
+                                  {"description", "Backend id to inspect."}}},
+                 {"purpose", purpose_property()}},
+            Json::array({"purpose"})),
+        {"backend", "operations"}));
+
+    tools.push_back(cli_tool(
+        "vm_backend_call",
+        "Run an operation defined by a backend extension. Call vm_backend_operations first to "
+        "see the available names and their argument schema.",
+        schema_with(
+            Json{{"backend", Json{{"type", "string"},
+                                  {"description", "Backend id; defaults to the session backend."}}},
+                 {"operation", Json{{"type", "string"},
+                                    {"description",
+                                     "Operation name from vm_backend_operations."}}},
+                 {"args", Json{{"type", "object"},
+                               {"additionalProperties", true},
+                               {"description",
+                                "Arguments for the operation (default empty object)."}}},
+                 {"purpose", purpose_property()}},
+            Json::array({"operation", "purpose"})),
+        {"backend", "call"}));
 
     tools.push_back(cli_tool(
         "vm_audit_list",

@@ -4,7 +4,7 @@
 // disks, screen capture, input injection and the privilege gate. This row only
 // exposes it to the harness:
 //
-//   * 20 `vm_*` tools, each carrying a mandatory `purpose`;
+//   * 23 `vm_*` tools, each carrying a mandatory `purpose`;
 //   * a `vmBridge` session projection folding tool activity for the UI;
 //   * authenticated `/vm-bridge/*` routes for the management pages;
 //   * the `delegate` elevation route, replayed through `ctx.shell` so the
@@ -274,6 +274,113 @@ function scrubSetupValue(value, secrets, seen = new WeakSet()) {
   return out
 }
 
+function normalizeSessionId(value) {
+  if (typeof value !== 'string') return undefined
+  const session = value.trim()
+  if (session === '' || session.length > 200 || /[\0\r\n]/.test(session)) return undefined
+  return session
+}
+
+/**
+ * Validate the session-backend route. `clear` drops a session override;
+ * otherwise a backend id is required. The kernel still validates that the id
+ * names a registered backend.
+ */
+function parseBackendUsePayload(payload) {
+  if (!isRecord(payload)) return invalidSetup('backend selection body must be a JSON object')
+  const session = normalizeSessionId(payload.session)
+  if (session === undefined) return invalidSetup('session is required')
+  if (payload.clear !== undefined && typeof payload.clear !== 'boolean') {
+    return invalidSetup('clear must be a boolean')
+  }
+  const clear = payload.clear === true
+  const backend = typeof payload.backend === 'string' ? payload.backend.trim() : ''
+  if (payload.backend !== undefined && payload.backend !== null && typeof payload.backend !== 'string') {
+    return invalidSetup('backend must be a string')
+  }
+  if (clear && backend !== '') return invalidSetup('use either backend or clear, not both')
+  if (!clear) {
+    if (backend === '') return invalidSetup('backend is required')
+    if (backend.length > 64 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(backend)) {
+      return invalidSetup('backend contains unsupported characters')
+    }
+  }
+  return { ok: true, session, clear, backend }
+}
+
+/**
+ * Turn one live-preview interaction into the restricted subset of kernel
+ * `input send` flags the browser UI may use. This is intentionally narrow:
+ * no arbitrary option names or raw command text reach argv.
+ */
+function parseUiInput(value) {
+  if (!isRecord(value)) return { ok: false, message: 'input must be a JSON object' }
+  const tokens = []
+  let actions = 0
+
+  if (value.move !== undefined) {
+    if (typeof value.move !== 'string' || !/^\d{1,5},\d{1,5}$/.test(value.move)) {
+      return { ok: false, message: 'move must be x,y coordinates' }
+    }
+    tokens.push('--move', value.move)
+    actions += 1
+  }
+
+  let hasClick = false
+  if (value.click !== undefined) {
+    if (!['left', 'middle', 'right'].includes(value.click)) {
+      return { ok: false, message: 'click must be left, middle or right' }
+    }
+    tokens.push('--click', value.click)
+    hasClick = true
+    actions += 1
+  }
+
+  if (value.double_click !== undefined && typeof value.double_click !== 'boolean') {
+    return { ok: false, message: 'double_click must be a boolean' }
+  }
+  if (value.double_click === true) {
+    if (!hasClick) return { ok: false, message: 'double_click needs click' }
+    tokens.push('--double')
+  }
+
+  if (value.wheel !== undefined) {
+    if (typeof value.wheel !== 'string' || !/^-?\d{1,4},-?\d{1,4}$/.test(value.wheel)) {
+      return { ok: false, message: 'wheel must be dx,dy steps' }
+    }
+    tokens.push('--wheel', value.wheel)
+    actions += 1
+  }
+
+  if (value.text !== undefined) {
+    if (typeof value.text !== 'string' || value.text.length < 1 || value.text.length > 512
+        || !/^[\x20-\x7E]+$/.test(value.text)) {
+      return { ok: false, message: 'text must be 1-512 printable ASCII characters' }
+    }
+    tokens.push('--text', value.text)
+    actions += 1
+  }
+
+  if (value.key !== undefined) {
+    if (typeof value.key !== 'string' || !/^[A-Za-z0-9+_-]{1,32}$/.test(value.key)) {
+      return { ok: false, message: 'key is invalid' }
+    }
+    tokens.push('--key', value.key)
+    actions += 1
+  }
+
+  if (value.combo !== undefined) {
+    if (typeof value.combo !== 'string' || !/^[A-Za-z0-9+_-]{1,64}$/.test(value.combo)) {
+      return { ok: false, message: 'combo is invalid' }
+    }
+    tokens.push('--combo', value.combo)
+    actions += 1
+  }
+
+  if (actions === 0) return { ok: false, message: 'input needs at least one action' }
+  return { ok: true, tokens }
+}
+
 // ---------------------------------------------------------------------------
 // Arguments → CLI flags (identical vocabulary to the kernel's MCP server)
 // ---------------------------------------------------------------------------
@@ -428,7 +535,7 @@ const TOOLS = [
       iso: { type: 'string' },
       net: { type: 'string', enum: ['nat', 'none'] },
       tags: { type: 'array', items: { type: 'string' } },
-      backend: { type: 'string', description: 'Override the active backend for this VM.' },
+      backend: { type: 'string', description: "Override this session's default backend for this VM." },
       start: { type: 'boolean', description: 'Start the VM right after creating it.' },
       extra: {
         type: 'object',
@@ -449,6 +556,7 @@ const TOOLS = [
     {
       owner: { type: 'string', description: '`mine` (default), `all`, or a session id.' },
       state: { type: 'string' },
+      backend: { type: 'string', description: 'Only machines using this backend.' },
       disposition: { type: 'string', enum: ['sandbox', 'persistent'] },
       tag: { type: 'string' },
       text: { type: 'string', description: 'Case-insensitive match on name, tags and config.' },
@@ -562,9 +670,34 @@ const TOOLS = [
     'Delete a preset and its image. Refused while a VM still references it.',
     { id: { type: 'string' }, confirm: { type: 'boolean', description: 'Acknowledge the deletion.' } },
     ['id', 'confirm']),
+  tool('vm_backend_use', ['backend', 'use'],
+    'Choose the default backend for subsequent operations in this session, or clear '
+      + 'the session override to follow the global default. A single operation or VM can '
+      + 'still select another backend explicitly (for example vm_create.backend).',
+    {
+      backend: { type: 'string', description: 'Backend id to use for this session.' },
+      clear: {
+        type: 'boolean',
+        description: "Drop this session's override and follow the global default.",
+      },
+    }),
   tool('vm_backend_status', ['backend', 'status'],
-    'Report the active backend, its availability, capability matrix and required privileges.',
+    "Report this session's effective backend (or the requested one), its availability, "
+      + 'capability matrix, required privileges and selection source.',
     { backend: { type: 'string', description: 'Inspect this backend instead.' } }),
+  tool('vm_backend_operations', ['backend', 'operations'],
+    'List the extra operations a backend extension provides (for example a backend-specific '
+      + 'command); built-in backends keep their normal machine commands.',
+    { backend: { type: 'string', description: 'Backend id to inspect.' } }),
+  tool('vm_backend_call', ['backend', 'call'],
+    'Run an operation that a backend extension defines. Call vm_backend_operations first to '
+      + 'see the available names and their argument schema.',
+    {
+      backend: { type: 'string', description: 'Backend id; defaults to the session backend.' },
+      operation: { type: 'string', description: 'Operation name from vm_backend_operations.' },
+      args: { type: 'object', description: 'Arguments for the operation (default empty object).' },
+    },
+    ['operation']),
   // Cross-session access is granted by the owning session's user, never by the
   // caller, so this tool reports the command the user has to confirm instead of
   // touching the store.
@@ -1099,43 +1232,73 @@ export function apply(ctx, config = {}) {
             path: '/vm-bridge/state',
             handler: async (request, response) => {
               if (rejectUnauthorized(request, response)) return
-              const session = queryOf(request).get('session') ?? ''
+              const params = queryOf(request)
+              const session = params.get('session') ?? ''
+              const compact = params.get('compact') === '1'
               try {
                 // `--as-user` marks the caller as the authenticated human at the
                 // console, so the panel can list every session's VMs and every
                 // grant. The cookie check above is what makes that safe.
                 const status = await call(session, ['status', '--as-user'])
-                const vms = await call(session, [
+                let vms = null
+                let presets = null
+                let grants = null
+                let audit = null
+                if (!compact) {
+                  vms = await call(session, [
+                    'vm',
+                    'list',
+                    '--owner',
+                    'all',
+                    '--limit',
+                    '200',
+                    '--as-user',
+                  ])
+                  presets = await call(session, ['preset', 'list', '--limit', '200'])
+                  grants = await call(session, ['auth', 'list', '--all', '--as-user'])
+                  // The management panel shows the console-wide audit trail. Passing
+                  // the panel's viewer session here would filter the kernel query to
+                  // that synthetic id and hide every agent's records.
+                  audit = await call('', ['audit', 'list', '--limit', '40', '--as-user'])
+                }
+                // The same query without `--as-user` is what this specific
+                // Session may see: its own VMs plus those explicitly shared
+                // with it. Session-scoped GUIs use this list, never the
+                // console-wide inventory above.
+                const scoped = await call(session, [
                   'vm',
                   'list',
                   '--owner',
                   'all',
                   '--limit',
                   '200',
-                  '--as-user',
                 ])
-                const presets = await call(session, ['preset', 'list', '--limit', '200'])
-                const grants = await call(session, ['auth', 'list', '--all', '--as-user'])
-                // The management panel shows the console-wide audit trail. Passing
-                // the panel's viewer session here would filter the kernel query to
-                // that synthetic id and hide every agent's records.
-                const audit = await call('', ['audit', 'list', '--limit', '40', '--as-user'])
                 const backends = await call(session, ['backend', 'list'])
-                const visibleVms = vms?.vms ?? []
+                const visibleVms = compact ? [] : (vms?.vms ?? [])
+                const sessionVms = Array.isArray(scoped?.vms) ? scoped.vms : []
+                const allowedVmIds = new Set(
+                  [...visibleVms, ...sessionVms]
+                    .map(vm => vm?.id)
+                    .filter(id => typeof id === 'string'),
+                )
                 const pointer_feedback = listPointerFeedback(
                   pointerFeedback,
                   Date.now(),
-                  new Set(visibleVms.map(vm => vm?.id).filter(id => typeof id === 'string')),
+                  allowedVmIds,
                 )
                 sendJson(response, 200, {
                   ok: true,
                   data: {
                     session,
                     backend: status?.active_backend ?? null,
+                    backend_source: status?.active_backend_source ?? null,
+                    global_backend: status?.global_backend ?? backends?.global ?? null,
+                    session_backend: status?.session_backend ?? backends?.session_backend ?? null,
                     sandbox_only: status?.sandbox_only === true,
                     token: status?.token ?? null,
                     vm_counts: status?.vm_counts ?? null,
                     vms: visibleVms,
+                    session_vms: sessionVms,
                     pointer_feedback,
                     presets: presets?.presets ?? [],
                     grants: grants?.grants ?? [],
@@ -1353,6 +1516,68 @@ export function apply(ctx, config = {}) {
         'vm-bridge: backend setup route',
       )
 
+      // POST /vm-bridge/backend/use  { session, backend?, clear? }
+      // Session-level default backend selection. The global `setup` row keeps
+      // changing the installation-wide default; this route only changes what
+      // one Session uses for its subsequent operations.
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'exact',
+            path: '/vm-bridge/backend/use',
+            handler: async (request, response) => {
+              if (rejectUnauthorized(request, response)) return
+              if ((request.method ?? 'GET').toUpperCase() !== 'POST') {
+                sendJson(response, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED' } })
+                return
+              }
+              const chunks = []
+              let size = 0
+              for await (const chunk of request) {
+                const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
+                size += buffer.length
+                if (size > SETUP_BODY_LIMIT) {
+                  sendJson(response, 413, {
+                    ok: false,
+                    error: { code: 'PAYLOAD_TOO_LARGE', message: 'backend selection body is too large' },
+                  })
+                  return
+                }
+                chunks.push(buffer)
+              }
+              let payload
+              try {
+                const raw = Buffer.concat(chunks).toString('utf8')
+                payload = JSON.parse(raw === '' ? '{}' : raw)
+              } catch {
+                sendJson(response, 400, {
+                  ok: false,
+                  error: { code: 'INVALID_ARGUMENT', message: 'backend selection body must be valid JSON' },
+                })
+                return
+              }
+              const parsed = parseBackendUsePayload(payload)
+              if (!parsed.ok) {
+                sendJson(response, 400, parsed)
+                return
+              }
+              const tokens = parsed.clear
+                ? ['backend', 'use', '--clear']
+                : ['backend', 'use', '--backend', parsed.backend]
+              try {
+                const data = await call(parsed.session, tokens)
+                sendJson(response, 200, { ok: true, data })
+              } catch (error) {
+                sendJson(response, 200, {
+                  ok: false,
+                  error: error?.payload ?? { code: 'KERNEL_ERROR', message: String(error) },
+                })
+              }
+            },
+          }),
+        'vm-bridge: backend use route',
+      )
+
       // POST /vm-bridge/action  { session, action, id, purpose }
       const ACTION_COMMANDS = {
         start: ['vm', 'start'],
@@ -1384,9 +1609,49 @@ export function apply(ctx, config = {}) {
                 return
               }
               const action = typeof payload.action === 'string' ? payload.action : ''
-              const command = ACTION_COMMANDS[action]
               const vmId = typeof payload.id === 'string' ? payload.id : ''
               const owner = typeof payload.session === 'string' ? payload.session : ''
+              if (action === 'input') {
+                const ownerId = normalizeSessionId(owner)
+                if (vmId === '' || ownerId === undefined) {
+                  sendJson(response, 400, {
+                    ok: false,
+                    error: { code: 'INVALID_ARGUMENT', message: 'session and id are required' },
+                  })
+                  return
+                }
+                const parsedInput = parseUiInput(payload.input)
+                if (!parsedInput.ok) {
+                  sendJson(response, 400, {
+                    ok: false,
+                    error: { code: 'INVALID_ARGUMENT', message: parsedInput.message },
+                  })
+                  return
+                }
+                const purpose = `management UI: input ${vmId}`.slice(0, PURPOSE_MAX)
+                try {
+                  const data = await call(ownerId, [
+                    'input',
+                    'send',
+                    '--id',
+                    vmId,
+                    '--purpose',
+                    purpose,
+                    ...parsedInput.tokens,
+                  ])
+                  if (recordPointerFeedback(pointerFeedback, ownerId, vmId, data)) {
+                    broadcastPointer(vmId)
+                  }
+                  sendJson(response, 200, { ok: true, data })
+                } catch (error) {
+                  sendJson(response, 200, {
+                    ok: false,
+                    error: error?.payload ?? { code: 'KERNEL_ERROR', message: String(error) },
+                  })
+                }
+                return
+              }
+              const command = ACTION_COMMANDS[action]
               if (command === undefined || vmId === '') {
                 sendJson(response, 400, {
                   ok: false,
@@ -1442,6 +1707,9 @@ export const __internals = {
   parseSetupPayload,
   buildSetupTokens,
   scrubSetupValue,
+  normalizeSessionId,
+  parseBackendUsePayload,
+  parseUiInput,
   SYSTEM_PROMPT_NAME,
   SYSTEM_PROMPT_ORDER,
   SYSTEM_PROMPT_TEXT,

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Virtual machines",
-    "description": "Create and drive virtual machines: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with sandbox expiry, preset disks, a live screen preview and a full set of tools your assistant can use.",
+    "description": "Create and drive virtual machines: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with a live session console, right-side status and preview, and per-session or per-operation backend choice.",
     "detail": "docs/DETAIL.md"
   }
 }

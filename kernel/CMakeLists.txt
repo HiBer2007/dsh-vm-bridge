@@ -37,58 +37,97 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Core library
+# Layers
+#
+# vmb_core_objects  platform-neutral domain/extension code (no OS headers)
+# vmb_platform_win  Windows execution layer: process, HTTP, credentials, native
+#                   backends, CLI entry wiring and the shared-library loader.
+#
+# The INTERFACE target `vmb_core` composes both layers; existing consumers keep
+# linking `vmb_core`. A future POSIX platform layer only needs to replace
+# vmb_platform_win and implement src/platform/platform.hpp.
 # ---------------------------------------------------------------------------
-set(VMB_SOURCES
+set(VMB_CORE_SOURCES
   src/util/error.cpp
-  src/util/text.cpp
   src/util/args.cpp
   src/util/sqlite.cpp
+  src/rfb/frame.cpp
+  src/rfb/keysym.cpp
+  src/rfb/client.cpp
+  src/core/i18n.cpp
+  src/core/janitor.cpp
+  src/core/store.cpp
+  src/core/backends.cpp
+  src/core/backend_extensions.cpp
+  src/backends/mock.cpp
+  src/backends/vnc.cpp
+  src/backends/probes.cpp
+  src/mcp/tools.cpp
+)
+
+set(VMB_PLATFORM_WIN_SOURCES
+  src/util/text.cpp
   src/util/process.cpp
   src/util/net.cpp
   src/util/hash.cpp
   src/util/credentials.cpp
   src/util/png.cpp
-  src/rfb/frame.cpp
   src/rfb/socket.cpp
-  src/rfb/keysym.cpp
-  src/rfb/client.cpp
   src/rfb/server.cpp
-  src/core/i18n.cpp
   src/core/paths.cpp
   src/core/privilege.cpp
   src/core/elevation.cpp
-  src/core/janitor.cpp
   src/core/presets.cpp
-  src/core/store.cpp
   src/core/session.cpp
-  src/core/backends.cpp
   src/backends/probe_util.cpp
-  src/backends/mock.cpp
   src/backends/windows_sandbox.cpp
   src/backends/qemu.cpp
   src/backends/vmware.cpp
   src/backends/virtualbox.cpp
   src/backends/hyperv.cpp
   src/backends/pve.cpp
-  src/backends/vnc.cpp
-  src/backends/probes.cpp
   src/agent/client.cpp
-  src/mcp/tools.cpp
   src/mcp/server.cpp
   src/cli/dispatch.cpp
 )
 
-add_library(vmb_core STATIC ${VMB_SOURCES})
-target_include_directories(vmb_core PUBLIC
+if(WIN32)
+  list(APPEND VMB_PLATFORM_WIN_SOURCES src/platform/win/dynamic_library.cpp)
+else()
+  set(VMB_PLATFORM_POSIX_SOURCES src/platform/posix/dynamic_library.cpp)
+endif()
+
+add_library(vmb_core_objects STATIC ${VMB_CORE_SOURCES})
+if(WIN32)
+  add_library(vmb_platform_win STATIC ${VMB_PLATFORM_WIN_SOURCES})
+  set(VMB_PLATFORM_TARGET vmb_platform_win)
+else()
+  add_library(vmb_platform_posix STATIC ${VMB_PLATFORM_POSIX_SOURCES})
+  set(VMB_PLATFORM_TARGET vmb_platform_posix)
+endif()
+
+foreach(vmb_layer_target vmb_core_objects ${VMB_PLATFORM_TARGET})
+  target_include_directories(${vmb_layer_target} PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+endforeach()
+
+add_library(vmb_core INTERFACE)
+target_include_directories(vmb_core INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/include)
-target_link_libraries(vmb_core PUBLIC vmb_sqlite)
+target_link_libraries(vmb_core INTERFACE
+  vmb_core_objects ${VMB_PLATFORM_TARGET} vmb_sqlite)
 
 if(WIN32)
-  target_link_libraries(vmb_core PUBLIC
+  target_link_libraries(vmb_core INTERFACE
     advapi32 ole32 oleaut32 uuid winhttp windowscodecs shell32 user32 shlwapi bcrypt
     ws2_32 version crypt32)
+else()
+  target_link_libraries(vmb_core INTERFACE ${CMAKE_DL_LIBS})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -96,6 +135,34 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(vmbridge src/main.cpp)
 target_link_libraries(vmbridge PRIVATE vmb_core)
+
+# Reference backend extension: an ordinary shared library using the public C
+# ABI in include/vmbridge/backend_plugin.h. It is copied beside the executable
+# into `backends/` so `vmbridge backend list` discovers it at runtime.
+add_library(vmbridge_backend_example SHARED
+  extensions/example/example_backend.cpp)
+target_include_directories(vmbridge_backend_example PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/include)
+set_target_properties(vmbridge_backend_example PROPERTIES
+  OUTPUT_NAME "vmbridge-backend-example"
+  PREFIX "")
+add_custom_command(TARGET vmbridge_backend_example POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:vmbridge>/backends
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:vmbridge_backend_example>
+          $<TARGET_FILE_DIR:vmbridge>/backends/$<TARGET_FILE_NAME:vmbridge_backend_example>
+  COMMENT "Staging the example backend extension")
+
+# Test fixture: claims an incompatible ABI version; never staged into the
+# normal backends directory, only used by extension_smoke to verify rejection.
+add_library(vmbridge_backend_bad_abi SHARED
+  extensions/example/bad_abi_backend.cpp)
+target_include_directories(vmbridge_backend_bad_abi PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(vmbridge_backend_bad_abi PROPERTIES
+  OUTPUT_NAME "vmbridge-backend-bad-abi"
+  PREFIX "")
 
 # Ship i18n resources next to the executable.
 add_custom_command(TARGET vmbridge POST_BUILD
@@ -132,6 +199,12 @@ if(WIN32)
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass
             -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.ps1
             -Exe $<TARGET_FILE:vmbridge>)
+
+  add_test(NAME extension_smoke
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/extension_smoke.ps1
+            -Exe $<TARGET_FILE:vmbridge>
+            -BadAbi $<TARGET_FILE:vmbridge_backend_bad_abi>)
 
   # Test doubles for QEMU so the backend's process handling, RFB capture/input
   # and QMP pause/resume can be verified without QEMU installed.

@@ -139,7 +139,7 @@ try {
 
   const listed = await client.request("tools/list", {});
   const tools = listed.result?.tools ?? [];
-  check("tools/list returns 20 tools", tools.length === 20);
+  check("tools/list returns 23 tools", tools.length === 23);
   check(
     "every tool advertises a purpose property and requires it",
     tools.every(
@@ -148,6 +148,35 @@ try {
         Array.isArray(tool.inputSchema?.required) &&
         tool.inputSchema.required.includes("purpose"),
     ),
+  );
+
+  const extensionOperations = payloadOf(
+    await client.call("vm_backend_operations", {
+      backend: "example",
+      purpose: "discover the loaded extension operations over MCP",
+    }),
+  );
+  check(
+    "tools/call reaches a dynamically loaded backend and lists its operations",
+    extensionOperations?.backends?.[0]?.id === "example" &&
+      extensionOperations.backends[0].operations?.some(
+        (operation) => operation.name === "example.echo",
+      ),
+  );
+  const extensionEcho = payloadOf(
+    await client.call("vm_backend_call", {
+      backend: "example",
+      operation: "example.echo",
+      args: { text: "from mcp" },
+      purpose: "run an extension-specific operation over MCP",
+    }),
+  );
+  check(
+    "vm_backend_call forwards JSON arguments and returns extension data",
+    extensionEcho?.backend === "example" &&
+      extensionEcho?.operation === "example.echo" &&
+      extensionEcho?.data?.message === "echo: from mcp" &&
+      extensionEcho?.data?.length === 8,
   );
 
   const oldVersion = await client.request("initialize", { protocolVersion: "2024-11-05" });
@@ -240,6 +269,45 @@ try {
   );
   check("vm_backend_status reports the active backend", backend?.id === "mock");
 
+  const selected = payloadOf(
+    await client.call("vm_backend_use", {
+      backend: "hyperv",
+      purpose: "select this session's backend without changing the global default",
+    }),
+  );
+  check(
+    "vm_backend_use selects a session default",
+    selected?.active_backend === "hyperv" &&
+      selected?.source === "session" &&
+      selected?.session_backend === "hyperv" &&
+      selected?.global_backend === "mock",
+  );
+  const selectedStatus = payloadOf(
+    await client.call("vm_backend_status", { purpose: "confirm the session default" }),
+  );
+  check(
+    "vm_backend_status reflects the selected session default",
+    selectedStatus?.id === "hyperv" && selectedStatus?.active === true,
+  );
+  const existingVm = payloadOf(
+    await client.call("vm_get", { id: vmId, purpose: "use an existing VM's own backend" }),
+  );
+  check(
+    "a session can still drive a VM created on another backend",
+    existingVm?.id === vmId && existingVm?.backend === "mock",
+  );
+  const overrideVm = payloadOf(
+    await client.call("vm_create", {
+      name: "mcp-backend-override",
+      disposition: "persistent",
+      backend: "mock",
+      purpose: "override the session backend for a single VM",
+    }),
+  );
+  check(
+    "vm_create can override the session backend for one operation",
+    overrideVm?.name === "mcp-backend-override" && overrideVm?.backend === "mock",
+  );
   const privilege = payloadOf(
     await client.call("vm_privilege_status", { purpose: "check the token level" }),
   );
@@ -309,6 +377,24 @@ try {
   check(
     "another MCP session cannot see this session's VM",
     otherList?.total === 0 && otherList?.session === "mcp-other-session",
+  );
+  const otherBackend = payloadOf(
+    await otherClient.call("vm_backend_status", { purpose: "check isolated backend selection" }),
+  );
+  check(
+    "another MCP session keeps the global backend while this one selected its own",
+    otherBackend?.id === "mock",
+  );
+  const cleared = payloadOf(
+    await client.call("vm_backend_use", {
+      clear: true,
+      purpose: "return this session to the global backend default",
+    }),
+  );
+  check(
+    "vm_backend_use can clear the session override",
+    cleared?.active_backend === "mock" && cleared?.source === "global" &&
+      cleared?.session_backend === null,
   );
   const otherGet = await otherClient.call("vm_get", {
     id: vmId,

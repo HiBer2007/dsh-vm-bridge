@@ -105,6 +105,18 @@ struct InputEvent {
 
 Json input_event_to_json(const InputEvent& event);
 
+// One operation a backend defines beyond the shared VM lifecycle. The host
+// publishes these through `backend operations`, `backend call`, MCP and the
+// DSH plugin. `input_schema` is a JSON Schema object for the argument object.
+struct BackendOperation {
+  std::string name;
+  std::string title;
+  std::string description;
+  Json input_schema = Json::object();
+};
+
+Json backend_operation_to_json(const BackendOperation& operation);
+
 // Backend contract. Every implementation owns one platform integration; the
 // kernel owns scoping, authorization, auditing and the unified JSON shape.
 class Backend {
@@ -113,6 +125,11 @@ class Backend {
 
   virtual std::string id() const = 0;
   virtual std::string display_key() const = 0;  // i18n key: backend.<id>
+  // Optional literal display name (used by extensions that ship their own
+  // name). Built-ins leave this empty and are localized via display_key.
+  virtual std::string display_name() const { return {}; }
+  // "builtin" for compiled backends, "extension" for dynamically loaded ones.
+  virtual std::string origin() const { return "builtin"; }
   virtual std::vector<std::string> modes() const { return {"local"}; }
 
   // Registry injects the environment after construction so availability probes
@@ -189,6 +206,14 @@ class Backend {
 
   virtual Json connect_info(const BackendEnv& env, const std::string& ref);
 
+  // -- extension-defined operations ---------------------------------------
+  // Built-ins return an empty list. Dynamically loaded backends fill this
+  // from their ABI manifest. The host validates names and requires `purpose`
+  // before calling `invoke_extension`.
+  virtual std::vector<BackendOperation> extension_operations() const { return {}; }
+  virtual Json invoke_extension(const BackendEnv& env, const std::string& name,
+                                const Json& args);
+
   // Shared JSON description used by `backend list/status`.
   Json describe(const BackendEnv& env) const;
 
@@ -210,10 +235,16 @@ class BackendRegistry {
   Backend* active();
 
   const BackendEnv& env() const { return env_; }
+  // Human-readable problems from the last extension scan (bad ABI, duplicate
+  // id, failed load). Empty when every candidate loaded cleanly.
+  const std::vector<std::string>& extension_diagnostics() const {
+    return extension_diagnostics_;
+  }
 
  private:
   BackendEnv env_;
   std::vector<std::unique_ptr<Backend>> backends_;
+  std::vector<std::string> extension_diagnostics_;
 };
 
 // Factory used by the registry; implemented in backends/*.cpp.

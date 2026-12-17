@@ -15,7 +15,7 @@ using namespace vmb;
 
 TEST_CASE("mcp: the catalog exposes the documented tool set") {
   const auto& tools = mcp::catalog();
-  CHECK(tools.size() == 20);
+  CHECK(tools.size() == 23);
 
   std::set<std::string> names;
   for (const auto& tool : tools) {
@@ -29,7 +29,9 @@ TEST_CASE("mcp: the catalog exposes the documented tool set") {
                                "vm_shutdown", "vm_delete", "vm_configure",
                                "vm_screen_capture", "vm_input_send", "vm_connect_info",
                                "vm_preset_query", "vm_preset_get", "vm_preset_register",
-                               "vm_preset_remove", "vm_auth_request", "vm_backend_status",
+                               "vm_preset_remove", "vm_auth_request", "vm_backend_use",
+                               "vm_backend_status",
+                               "vm_backend_operations", "vm_backend_call",
                                "vm_audit_list", "vm_privilege_status",
                                "vm_privilege_elevate"}) {
     CHECK_MESSAGE(names.count(expected) == 1, expected);
@@ -94,6 +96,21 @@ TEST_CASE("mcp: aliases map onto the CLI vocabulary") {
   const Args args = Args::parse(tokens, 0, common_switch_names());
   CHECK(args.get("vm") == "abc");
   CHECK(args.flag("yes"));
+}
+
+TEST_CASE("mcp: session backend selection maps to backend use") {
+  const auto select = mcp::argv_from_params(
+      Json{{"backend", "hyperv"}, {"purpose", "use hyperv in this session"}},
+      {"backend", "use"});
+  const Args selected = Args::parse(select, 0, common_switch_names());
+  CHECK(selected.positionals() == std::vector<std::string>{"backend", "use"});
+  CHECK(selected.get("backend") == "hyperv");
+
+  const auto clear = mcp::argv_from_params(
+      Json{{"clear", true}, {"purpose", "follow the global backend"}},
+      {"backend", "use"});
+  const Args cleared = Args::parse(clear, 0, common_switch_names());
+  CHECK(cleared.flag("clear"));
 }
 
 TEST_CASE("mcp: backend extra options flatten into repeated --extra flags") {

@@ -7,6 +7,7 @@
 #include "core/i18n.hpp"
 #include "core/paths.hpp"
 #include "core/store.hpp"
+#include "core/backend_extensions.hpp"
 #include "util/error.hpp"
 #include "util/text.hpp"
 
@@ -40,6 +41,15 @@ Json capabilities_to_json(const Capabilities& capabilities) {  Json out = Json::
   out["input"] = input_level_name(capabilities.input);
   out["preset_style"] = capabilities.preset_style;
   if (!capabilities.extra.is_null()) out["extra"] = capabilities.extra;
+  return out;
+}
+
+Json backend_operation_to_json(const BackendOperation& operation) {
+  Json out = Json::object();
+  out["name"] = operation.name;
+  out["title"] = operation.title.empty() ? operation.name : operation.title;
+  out["description"] = operation.description;
+  if (operation.input_schema.is_object()) out["input_schema"] = operation.input_schema;
   return out;
 }
 
@@ -208,9 +218,22 @@ Json Backend::connect_info(const BackendEnv& env, const std::string& ref) {
        {{"backend", id()}, {"milestone", "M7"}});
 }
 
+Json Backend::invoke_extension(const BackendEnv& env, const std::string& name,
+                               const Json& args) {
+  (void)env;
+  (void)args;
+  fail(ErrorCode::BackendUnsupported,
+       "Backend '" + id() + "' does not provide the operation '" + name + "'",
+       {{"backend", id()}, {"operation", name}, {"code", "BACKEND_UNSUPPORTED"}});
+}
+
 Json Backend::describe(const BackendEnv& env) const {  Json out = Json::object();
   out["id"] = id();
-  out["display_name"] = I18n::instance().t(std::string("backend.") + id(), id());
+  const std::string literal_name = display_name();
+  out["display_name"] =
+      !literal_name.empty() ? literal_name
+                            : I18n::instance().t(std::string("backend.") + id(), id());
+  out["origin"] = origin();
   out["implemented"] = implemented();
   out["modes"] = modes();
 
@@ -229,6 +252,11 @@ Json Backend::describe(const BackendEnv& env) const {  Json out = Json::object()
     required[op] = privilege_name(required_privilege(op));
   }
   out["required_privilege"] = required;
+  Json operations = Json::array();
+  for (const auto& operation : extension_operations()) {
+    operations.push_back(backend_operation_to_json(operation));
+  }
+  out["operations"] = std::move(operations);
   (void)env;
   return out;
 }
@@ -237,6 +265,21 @@ BackendRegistry::BackendRegistry(const Paths* paths, Store* store) {
   env_.paths = paths;
   env_.store = store;
   backends_ = create_backends();
+  for (auto& extension : load_backend_extensions(env_, &extension_diagnostics_)) {
+    bool duplicate = false;
+    for (const auto& backend : backends_) {
+      if (backend->id() == extension->id()) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
+      extension_diagnostics_.push_back("extension '" + extension->id() +
+                                       "' ignored: another backend already uses that id");
+      continue;
+    }
+    backends_.push_back(std::move(extension));
+  }
   for (auto& backend : backends_) backend->bind(env_);
 }
 

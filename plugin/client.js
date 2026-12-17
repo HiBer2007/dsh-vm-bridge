@@ -13,12 +13,20 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useMemo, useRef, useState } = React
+    const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'vmBridge'
     const PANEL_ID = 'vm-bridge'
     const POLL_MS = 5000
     const TABS = ['monitor', 'list', 'presets', 'backend', 'grants', 'audit']
+    const SESSION_VIEW_ID = 'vm-bridge'
+    const RIGHT_TAB_KIND = 'vm-bridge.status'
+    const RIGHT_TAB_ID = '@local/dsh-vm-bridge/status'
+    const ENV_ROW_IDS = {
+      machines: 'vm-bridge.env.machines',
+      running: 'vm-bridge.env.running',
+      backend: 'vm-bridge.env.backend',
+    }
 
     // ---------------------------------------------------------------- i18n
     const zh = {
@@ -124,6 +132,61 @@ window.__ModuleLoader__.load({
       'cap.screen': '画面',
       'cap.input': '键鼠',
       'cap.preset_clone': '预设磁盘',
+      'view.tab': '虚拟机',
+      'view.title': '虚拟机画面',
+      'view.subtitle': '只看当前会话；查看实时画面，启停虚拟机，并直接点击或输入文字。',
+      'view.machines': '本会话的虚拟机',
+      'view.empty_title': '这个会话还没有虚拟机',
+      'view.empty_hint': '先选择本会话使用的后端，再让助手创建一台虚拟机；运行后这里会显示实时画面。',
+      'view.input_label': '发送文字到虚拟机',
+      'view.input_placeholder': '输入 ASCII 文字，按回车发送',
+      'view.input_send': '发送',
+      'view.key_enter': '回车',
+      'view.key_esc': 'Esc',
+      'view.key_tab': 'Tab',
+      'right.title': '虚拟机状态',
+      'right.description': '查看当前会话的虚拟机状态与实时预览',
+      'right.machines': '当前会话的虚拟机',
+      'right.empty': '当前会话还没有虚拟机。',
+      'right.total': '总计',
+      'right.running': '运行中',
+      'right.backend': '当前会话后端',
+      'header.open': '当前会话的虚拟机',
+      'env.machines': '虚拟机',
+      'env.running': '运行中的虚拟机',
+      'env.backend': '当前会话后端',
+      'backend.name.hyperv': 'Hyper-V',
+      'backend.name.vmware': 'VMware Workstation Pro',
+      'backend.name.virtualbox': 'Oracle VM VirtualBox',
+      'backend.name.qemu': 'QEMU（VNC）',
+      'backend.name.pve': 'Proxmox VE',
+      'backend.name.windows-sandbox': 'Windows 沙盒',
+      'backend.name.mock': 'Mock（仅用于测试）',
+      'backend.source.session': '仅本会话',
+      'backend.source.global': '全局默认',
+      'backend.source.default': '内置默认',
+      'backend.source.override': '单次选择',
+      'backend.follow_global': '跟随全局默认',
+      'backend.this_session': '仅本会话',
+      'backend.session_label': '当前会话后端',
+      'action.pause': '暂停',
+      'action.resume': '恢复',
+      'action.cancel': '取消',
+      'action.retry': '重试',
+      'action.delete_confirm': '确认删除',
+      'action.delete_hint': '删除会同时移除虚拟机磁盘，且无法撤销。',
+      'action.pause_hint': '暂时挂起虚拟机，可随时恢复。',
+      'action.stop_hint': '立即强制断电，不等待系统完成关机。',
+      'action.shutdown_hint': '请求系统正常关机。',
+      'screen.not_running': '虚拟机未运行。启动后这里会显示实时画面。',
+      'screen.paused': '虚拟机已暂停。恢复后这里会继续显示实时画面。',
+      'screen.keyboard_only': '此后端只支持键盘输入，不能点击画面。',
+      'screen.input_unavailable': '此后端没有可用的键鼠输入。',
+      'screen.live': '实时画面',
+      'screen.image_error': '画面暂时获取失败。',
+      'screen.click_hint': '点击画面发送左键；Shift+点击发送双击；Alt+点击发送中键；右键发送右键。',
+      'right.backend_note': '会话后端用于新建虚拟机；已有虚拟机保留各自的创建后端。',
+      'env.open_hint': '点击打开右侧虚拟机状态',
     }
 
     const en = {
@@ -229,6 +292,61 @@ window.__ModuleLoader__.load({
       'cap.screen': 'Screen',
       'cap.input': 'Keyboard & mouse',
       'cap.preset_clone': 'Preset disks',
+      'view.tab': 'Machines',
+      'view.title': 'Machine screen',
+      'view.subtitle': 'This session only: watch the live screen, control machines, and click or type directly.',
+      'view.machines': 'Machines in this session',
+      'view.empty_title': 'No machines in this session yet',
+      'view.empty_hint': 'Pick a backend for this session, then ask your assistant to create a machine. Its live screen appears here once it runs.',
+      'view.input_label': 'Send text to the machine',
+      'view.input_placeholder': 'Type ASCII text and press Enter',
+      'view.input_send': 'Send',
+      'view.key_enter': 'Enter',
+      'view.key_esc': 'Esc',
+      'view.key_tab': 'Tab',
+      'right.title': 'VM status',
+      'right.description': 'See this session’s machine status and live preview',
+      'right.machines': 'Machines in this session',
+      'right.empty': 'No machines in this session yet.',
+      'right.total': 'Total',
+      'right.running': 'Running',
+      'right.backend': 'Session backend',
+      'header.open': 'Machines in this session',
+      'env.machines': 'Machines',
+      'env.running': 'Running now',
+      'env.backend': 'Session backend',
+      'backend.name.hyperv': 'Hyper-V',
+      'backend.name.vmware': 'VMware Workstation Pro',
+      'backend.name.virtualbox': 'Oracle VM VirtualBox',
+      'backend.name.qemu': 'QEMU (VNC)',
+      'backend.name.pve': 'Proxmox VE',
+      'backend.name.windows-sandbox': 'Windows Sandbox',
+      'backend.name.mock': 'Mock (for testing)',
+      'backend.source.session': 'This session',
+      'backend.source.global': 'Global default',
+      'backend.source.default': 'Built-in default',
+      'backend.source.override': 'One-off choice',
+      'backend.follow_global': 'Use global default',
+      'backend.this_session': 'This session only',
+      'backend.session_label': 'Session backend',
+      'action.pause': 'Pause',
+      'action.resume': 'Resume',
+      'action.cancel': 'Cancel',
+      'action.retry': 'Retry',
+      'action.delete_confirm': 'Confirm delete',
+      'action.delete_hint': 'Deleting also removes the VM disks and cannot be undone.',
+      'action.pause_hint': 'Temporarily suspend the machine; resume it later.',
+      'action.stop_hint': 'Cut power immediately without waiting for the guest to shut down.',
+      'action.shutdown_hint': 'Ask the guest operating system to shut down cleanly.',
+      'screen.not_running': 'This machine is not running. Start it to see the live screen here.',
+      'screen.paused': 'This machine is paused. Resume it to continue seeing the live screen here.',
+      'screen.keyboard_only': 'This backend accepts keyboard input only; clicking the screen is disabled.',
+      'screen.input_unavailable': 'This backend has no keyboard or pointer input.',
+      'screen.live': 'Live',
+      'screen.image_error': 'The screen could not be fetched right now.',
+      'screen.click_hint': 'Click the screen for a left click; Shift+click for a double click; Alt+click for a middle click; right-click for a right click.',
+      'right.backend_note': 'The session backend is used for new machines; each existing machine keeps the backend that created it.',
+      'env.open_hint': 'Open the VM status sidebar',
     }
 
     // ------------------------------------------------------------- artwork
@@ -333,7 +451,86 @@ window.__ModuleLoader__.load({
 .dsvmb_success{margin:0 0 12px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .dsvmb_success ul{margin:6px 0 0;padding-left:18px}
 .dsvmb_wizardActions{display:flex;gap:8px;align-items:center;margin-top:12px}
-@media (prefers-reduced-motion:reduce){.dsvmb_tab{transition:none}}
+.dsvmb_warn{margin:0;padding:9px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:17px;overflow-wrap:anywhere}
+.dsvmb_svRoot{display:flex;flex-direction:column;gap:14px;min-height:0;height:100%;box-sizing:border-box;padding:18px 24px 28px;overflow:auto;color:var(--dsw-alias-label-primary)}
+.dsvmb_svRoot *,.dsvmb_side *{box-sizing:border-box}
+.dsvmb_svHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.dsvmb_svHeading{display:flex;align-items:flex-start;gap:10px;min-width:0}
+.dsvmb_svMark{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);flex:none}
+.dsvmb_svTitle{margin:0;font-size:18px;line-height:26px;font-weight:600}
+.dsvmb_svSub{margin:4px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));max-width:680px}
+.dsvmb_svHeadMeta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.dsvmb_svBackend{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.dsvmb_select{appearance:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);padding:4px 8px;font:inherit;font-size:12px;line-height:18px;max-width:220px}
+.dsvmb_select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dsvmb_srcBadge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);font-size:10px;line-height:16px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.dsvmb_svBody{display:flex;align-items:flex-start;gap:16px;min-height:0}
+.dsvmb_svRail{width:236px;flex:none;display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsvmb_svRailHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 4px 4px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_svCount{padding:0 6px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;font-size:10px;line-height:16px}
+.dsvmb_svItem{appearance:none;display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:8px 10px;border:1px solid transparent;border-radius:10px;background:transparent;color:inherit;cursor:pointer;font:inherit}
+.dsvmb_svItem:hover{background:var(--dsw-alias-bg-layer-2)}
+.dsvmb_svItem[data-selected=true]{border-color:var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2)}
+.dsvmb_svItem:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px}
+.dsvmb_svItemBody{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.dsvmb_svItemName{font-size:12px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsvmb_svItemMeta{font-size:10px;line-height:15px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsvmb_svStage{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}
+.dsvmb_svStageHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dsvmb_svName{font-size:16px;line-height:24px;font-weight:600;overflow-wrap:anywhere}
+.dsvmb_svMeta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_svId{width:100%;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow-wrap:anywhere}
+.dsvmb_svCountdown{white-space:nowrap}
+.dsvmb_screen{position:relative;width:min(100%,calc(min(42vh,440px) * 1.7778));aspect-ratio:16/9;align-self:center;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-2);overflow:hidden;display:flex;align-items:center;justify-content:center}
+.dsvmb_screen img{display:block;width:100%;height:100%;object-fit:contain;user-select:none}
+.dsvmb_screenInteractive img{cursor:crosshair}
+.dsvmb_screenEmpty{padding:24px;text-align:center;font-size:12px;line-height:19px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));display:flex;flex-direction:column;align-items:center;gap:8px}
+.dsvmb_screenLive{position:absolute;left:10px;top:10px;display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);font-size:10px;line-height:16px;color:var(--dsw-alias-label-secondary);pointer-events:none}
+.dsvmb_screenLive::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-ok-primary,var(--dsw-alias-brand-primary))}
+.dsvmb_svControls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsvmb_btnBig{min-height:32px;padding:6px 12px;font-size:12px;line-height:18px;border-radius:9px}
+.dsvmb_svControls .dsvmb_btn,.dsvmb_svInputForm .dsvmb_btn,.dsvmb_svKeys .dsvmb_btn,.dsvmb_rowActions .dsvmb_btn{min-height:30px}
+.dsvmb_svHint{font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_svInputRow{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.dsvmb_svInputLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);font-weight:500}
+.dsvmb_svInputForm{display:flex;align-items:center;gap:8px}
+.dsvmb_svInput{appearance:none;flex:1;min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);padding:6px 8px;font:inherit;font-size:12px;line-height:18px}
+.dsvmb_svInput:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dsvmb_svKeys{display:flex;gap:6px;flex-wrap:wrap}
+.dsvmb_svEmpty{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:60px 24px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_svEmptyMark{display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;border:1px solid var(--dsw-alias-border-l1);border-radius:18px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary)}
+.dsvmb_svEmptyTitle{margin:4px 0 0;font-size:15px;line-height:22px;color:var(--dsw-alias-label-primary);font-weight:600}
+.dsvmb_svEmptyHint{margin:0;max-width:440px;font-size:12px;line-height:19px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_side{display:flex;flex-direction:column;gap:12px;min-height:0;height:100%;overflow:auto;box-sizing:border-box;padding:14px;color:var(--dsw-alias-label-primary)}
+.dsvmb_sideHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dsvmb_sideHeading{display:flex;align-items:center;gap:9px;min-width:0}
+.dsvmb_sideTitle{margin:0;font-size:15px;line-height:22px;font-weight:600}
+.dsvmb_sideField{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.dsvmb_sideLabel{font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+.dsvmb_sideBackendRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsvmb_sideStats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.dsvmb_stat{display:flex;flex-direction:column;gap:1px;padding:9px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.dsvmb_statValue{font-size:20px;line-height:26px;font-weight:600;font-variant-numeric:tabular-nums}
+.dsvmb_statLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_sideEmpty{padding:22px 8px;text-align:center;font-size:12px;line-height:19px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.dsvmb_sideVmList{display:flex;flex-wrap:wrap;gap:6px}
+.dsvmb_sideVm{appearance:none;display:inline-flex;align-items:center;gap:6px;max-width:100%;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);padding:4px 9px;font:inherit;font-size:11px;line-height:16px;cursor:pointer}
+.dsvmb_sideVm:hover{background:var(--dsw-alias-bg-layer-2)}
+.dsvmb_sideVm[data-selected=true]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary)}
+.dsvmb_sideVmName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsvmb_sidePreview{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-1)}
+.dsvmb_sidePreviewHead{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.dsvmb_sideVmTitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:600}
+.dsvmb_hdrBtn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background-color:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background-color .15s ease,color .15s ease}
+.dsvmb_hdrBtn:hover{background-color:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.dsvmb_hdrBtn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dsvmb_hdrBtn[data-active=true]{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-brand-primary)}
+.dsvmb_hdrIcon{display:grid;place-items:center}
+.dsvmb_hdrBadge{font-variant-numeric:tabular-nums;font-size:11px;font-weight:600}
+.dsvmb_envValue{font-size:11px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsvmb_envValue[data-error=true]{color:var(--dsw-alias-state-error-primary,var(--dsw-alias-label-primary));font-weight:600}
+@media (max-width:780px){.dsvmb_svBody{flex-direction:column}.dsvmb_svRail{width:100%;flex-direction:row;flex-wrap:wrap}.dsvmb_svRailHead{width:100%}.dsvmb_svItem{width:auto;max-width:100%}}
+@media (prefers-reduced-motion:reduce){.dsvmb_tab,.dsvmb_hdrBtn{transition:none}}
 `
 
     function installStyles(ctx) {
@@ -349,8 +546,8 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------ data layer
-    async function readState(session) {
-      const url = `/vm-bridge/state?session=${encodeURIComponent(session)}`
+    async function readState(session, compact = false) {
+      const url = `/vm-bridge/state?session=${encodeURIComponent(session)}${compact ? '&compact=1' : ''}`
       const response = await fetch(url, { credentials: 'same-origin', headers: { accept: 'application/json' } })
       const body = await response.json().catch(() => undefined)
       if (body === undefined) throw new Error(`state route returned ${response.status}`)
@@ -388,6 +585,21 @@ window.__ModuleLoader__.load({
         failure.code = code
         failure.status = response.status
         throw failure
+      }
+      return body.data
+    }
+
+    async function postBackendUse(payload) {
+      const response = await fetch('/vm-bridge/backend/use', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = await response.json().catch(() => undefined)
+      if (body === undefined) throw new Error(`backend selection route returned ${response.status}`)
+      if (body.ok !== true) {
+        throw new Error(body.error?.message ?? body.error?.code ?? 'backend selection failed')
       }
       return body.data
     }
@@ -507,6 +719,165 @@ window.__ModuleLoader__.load({
         left: (offsetX + (pointer.x / width) * contentWidth) * 100,
         top: (offsetY + (pointer.y / height) * contentHeight) * 100,
       }
+    }
+
+    // Inverse of pointerOverlayPosition for a click on a letterboxed preview.
+    // The browser sends `object-fit: contain`, so clicks in the side bars are
+    // not guest coordinates and produce null.
+    function guestPointFromPointer(clientX, clientY, box, imageSize) {
+      if (!box || !imageSize || typeof clientX !== 'number' || typeof clientY !== 'number') return null
+      const width = imageSize.width
+      const height = imageSize.height
+      const boxWidth = box.width
+      const boxHeight = box.height
+      if (![width, height, boxWidth, boxHeight].every(value => Number.isFinite(value) && value > 0)) return null
+      const imageAspect = width / height
+      const boxAspect = boxWidth / boxHeight
+      let contentWidth = 1
+      let contentHeight = 1
+      if (imageAspect > boxAspect) contentHeight = boxAspect / imageAspect
+      else contentWidth = imageAspect / boxAspect
+      const offsetX = (1 - contentWidth) / 2
+      const offsetY = (1 - contentHeight) / 2
+      const normalizedX = ((clientX - box.left) / boxWidth - offsetX) / contentWidth
+      const normalizedY = ((clientY - box.top) / boxHeight - offsetY) / contentHeight
+      if (normalizedX < 0 || normalizedX > 1 || normalizedY < 0 || normalizedY > 1) return null
+      return {
+        x: Math.min(width - 1, Math.max(0, Math.floor(normalizedX * width))),
+        y: Math.min(height - 1, Math.max(0, Math.floor(normalizedY * height))),
+      }
+    }
+
+    function vmCapabilities(vm, backends) {
+      if (vm?.backend_capabilities) return vm.backend_capabilities
+      const entry = Array.isArray(backends) ? backends.find(item => item?.id === vm?.backend) : undefined
+      return entry?.capabilities ?? {}
+    }
+
+    function sessionMachines(data, sessionId) {
+      if (!data || typeof data !== 'object') return []
+      if (Array.isArray(data.session_vms)) return data.session_vms
+      const all = Array.isArray(data.vms) ? data.vms : []
+      return all.filter(vm => typeof sessionId !== 'string' || sessionId === '' || vm.owner_session === sessionId)
+    }
+
+    function backendName(value, backends, t) {
+      const id = typeof value === 'string' ? value : value?.id
+      if (typeof id !== 'string' || id === '') return '---'
+      const key = `backend.name.${id}`
+      const translated = t(key)
+      if (typeof translated === 'string' && translated !== key) return translated
+      const entry = typeof value === 'object' && value !== null
+        ? value
+        : (Array.isArray(backends) ? backends.find(item => item?.id === id) : undefined)
+      return entry?.display_name ?? entry?.id ?? id
+    }
+
+    function backendSourceLabel(source, t) {
+      const key = `backend.source.${typeof source === 'string' ? source : 'default'}`
+      const translated = t(key)
+      return typeof translated === 'string' && translated !== key ? translated : (source ?? '---')
+    }
+
+    // One shared polling cache per Session. The big view, right panel, header
+    // badge and all environment rows subscribe to the same snapshot, so adding
+    // the GUIs does not multiply kernel invocations.
+    const EMPTY_SESSION_SNAPSHOT = Object.freeze({
+      loading: true,
+      data: null,
+      error: null,
+      receivedAt: 0,
+      selectedVmId: null,
+    })
+
+    function createVmStore() {
+      const entries = new Map()
+      const ensure = session => {
+        let entry = entries.get(session)
+        if (entry === undefined) {
+          entry = {
+            snapshot: EMPTY_SESSION_SNAPSHOT,
+            listeners: new Set(),
+            timer: null,
+            inflight: null,
+          }
+          entries.set(session, entry)
+        }
+        return entry
+      }
+      const refresh = async (session, force = false) => {
+        const entry = ensure(session)
+        while (entry.inflight !== null) {
+          if (!force) return entry.inflight
+          try { await entry.inflight } catch { /* reported in the snapshot */ }
+        }
+        const run = (async () => {
+          try {
+            // Session GUIs only need the effective backend, this Session's
+            // visible VMs and the backend catalog. The management panel keeps
+            // the full response (all VMs, presets, grants and audit).
+            const data = await readState(session, true)
+            entry.snapshot = {
+              loading: false, data, error: null, receivedAt: Date.now(),
+              selectedVmId: entry.snapshot.selectedVmId ?? null,
+            }
+          } catch (failure) {
+            entry.snapshot = {
+              loading: false,
+              data: entry.snapshot.data,
+              error: String(failure?.message ?? failure),
+              receivedAt: Date.now(),
+              selectedVmId: entry.snapshot.selectedVmId ?? null,
+            }
+          }
+          for (const listener of [...entry.listeners]) {
+            try { listener() } catch { /* a sibling view must not break polling */ }
+          }
+          return entry.snapshot
+        })()
+        entry.inflight = run
+        try {
+          return await run
+        } finally {
+          if (entry.inflight === run) entry.inflight = null
+        }
+      }
+      const subscribe = (session, listener) => {
+        const entry = ensure(session)
+        entry.listeners.add(listener)
+        if (entry.listeners.size === 1 && session !== '') {
+          void refresh(session)
+          if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+            entry.timer = window.setInterval(() => { void refresh(session) }, POLL_MS)
+          }
+        }
+        return () => {
+          entry.listeners.delete(listener)
+          if (entry.listeners.size === 0 && entry.timer !== null) {
+            window.clearInterval(entry.timer)
+            entry.timer = null
+          }
+        }
+      }
+      const getSnapshot = session => ensure(session).snapshot
+      // The big view and right sidebar share which machine is being watched.
+      // Selection is per browser tab/session, not kernel state.
+      const selectVm = (session, vmId) => {
+        const entry = ensure(session)
+        if (entry.snapshot.selectedVmId === vmId) return
+        entry.snapshot = { ...entry.snapshot, selectedVmId: vmId }
+        for (const listener of [...entry.listeners]) {
+          try { listener() } catch { /* a sibling view must not break selection */ }
+        }
+      }
+      return { refresh, subscribe, getSnapshot, selectVm }
+    }
+
+    function useSessionVm(vmStore, sessionId) {
+      const session = typeof sessionId === 'string' ? sessionId : ''
+      const subscribe = useCallback(listener => vmStore.subscribe(session, listener), [vmStore, session])
+      const getSnapshot = useCallback(() => vmStore.getSnapshot(session), [vmStore, session])
+      return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
     }
 
     function formatSeconds(total) {
@@ -1221,6 +1592,716 @@ window.__ModuleLoader__.load({
           body))
     }
 
+    // ---------------------------------------------------- session-scoped GUIs
+    function useNow(intervalMs = 1000) {
+      const [now, setNow] = useState(() => Date.now())
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.setInterval !== 'function') return undefined
+        const timer = window.setInterval(() => setNow(Date.now()), intervalMs)
+        return () => window.clearInterval(timer)
+      }, [intervalMs])
+      return now
+    }
+
+    async function submitVmAction(vmStore, sessionId, vm, action, extra) {
+      const owner = typeof vm.owner_session === 'string' && vm.owner_session !== ''
+        ? vm.owner_session
+        : sessionId
+      await postAction({ session: owner, action, id: vm.id, ...(extra ?? {}) })
+      await vmStore.refresh(sessionId, true)
+    }
+
+    function VmScreen({
+      vm, t, backends, pointerFeedback, now, nonce = 0,
+      interactive = false, busy = false, onInput,
+    }) {
+      const caps = vmCapabilities(vm, backends)
+      const canCapture = caps.screenshot !== undefined && caps.screenshot !== 'none'
+      const running = vm?.state === 'running'
+      const [imageSize, setImageSize] = useState(null)
+      const [livePointer, setLivePointer] = useState(undefined)
+      const [imageError, setImageError] = useState(false)
+      const [imageRetry, setImageRetry] = useState(0)
+      const pointerStamp = pointerFeedback?.updated_at ?? 0
+      useEffect(() => { setImageSize(null) }, [vm.id])
+      useEffect(() => { setLivePointer(undefined) }, [vm.id])
+      useEffect(() => { setImageError(false) }, [vm.id])
+      useEffect(() => {
+        setLivePointer(current => {
+          if (pointerFeedback && (current === undefined || current === null
+              || typeof current.updated_at !== 'number' || current.updated_at < pointerStamp)) {
+            return undefined
+          }
+          return current
+        })
+      }, [pointerStamp, pointerFeedback, vm.id])
+      const liveFrame = useScreenshotStream(vm, canCapture && running, setLivePointer)
+      useEffect(() => { setImageError(false) }, [liveFrame])
+      const pointer = livePointer === undefined ? pointerFeedback : livePointer
+      const pointerPosition = canCapture && running && pointer && pointer.expires_at > now
+        ? pointerOverlayPosition(pointer, imageSize, 16 / 9)
+        : null
+      const pointerNode = pointerPosition === null ? null : h('span', {
+        key: `${pointer.updated_at}:${pointer.gesture?.kind ?? 'move'}`,
+        className: 'dsvmb_pointer',
+        'data-gesture': pointer.gesture?.kind ?? 'move',
+        'aria-hidden': 'true',
+        style: { left: `${pointerPosition.left}%`, top: `${pointerPosition.top}%` },
+      },
+      h('span', { className: 'dsvmb_pointerRing' }),
+      h('svg', { className: 'dsvmb_pointerIcon', viewBox: '0 0 24 24', focusable: 'false' },
+        h('path', {
+          d: 'M4 2 L4 19 L9 15 L12.8 22 L16 20.4 L12.2 13.8 L18.5 12.5 Z',
+          fill: 'var(--dsw-alias-brand-primary,#3488ff)',
+          stroke: '#fff',
+          strokeWidth: '1.3',
+          strokeLinejoin: 'round',
+        })))
+
+      const pointerReady = interactive && running && !busy && caps.input === 'full'
+      const sendPointer = (event, button) => {
+        if (!pointerReady) return
+        const target = event?.currentTarget
+        const point = target?.getBoundingClientRect
+          ? guestPointFromPointer(event.clientX, event.clientY, target.getBoundingClientRect(), imageSize)
+          : null
+        if (point === null) return
+        const input = { move: `${point.x},${point.y}`, click: button }
+        if (button === 'left' && event.shiftKey) input.double_click = true
+        if (typeof onInput === 'function') onInput(input)
+      }
+
+      let body
+      if (!canCapture) {
+        body = h('div', { className: 'dsvmb_screenEmpty' }, t('note.screenshot_unavailable'))
+      } else if (!running) {
+        body = h('div', { className: 'dsvmb_screenEmpty' },
+          vm.state === 'paused' ? t('screen.paused') : t('screen.not_running'))
+      } else if (imageError) {
+        body = h('div', { className: 'dsvmb_screenEmpty', role: 'status' },
+          h('span', null, t('screen.image_error')),
+          h('button', {
+            type: 'button', className: 'dsvmb_btn',
+            onClick: () => {
+              setImageError(false)
+              setImageRetry(value => value + 1)
+            },
+          }, t('action.retry')))
+      } else {
+        body = h(React.Fragment, null,
+          h('img', {
+            key: `${vm.id}:${imageRetry}`,
+            src: liveFrame ?? screenshotUrl(vm, `${nonce}.${imageRetry}`),
+            alt: vm.name,
+            loading: 'lazy',
+            draggable: false,
+            title: pointerReady ? t('screen.click_hint') : vm.name,
+            onError: () => setImageError(true),
+            onLoad: event => {
+              const target = event?.currentTarget
+              if (target && target.naturalWidth > 0 && target.naturalHeight > 0) {
+                setImageSize({ width: target.naturalWidth, height: target.naturalHeight })
+              }
+            },
+            onClick: pointerReady ? event => sendPointer(event, event.altKey ? 'middle' : 'left') : undefined,
+            onContextMenu: pointerReady
+              ? event => {
+                  event.preventDefault()
+                  sendPointer(event, 'right')
+                }
+              : undefined,
+          }),
+          pointerNode)
+      }
+      return h('div', {
+        className: `dsvmb_screen${pointerReady ? ' dsvmb_screenInteractive' : ''}`,
+        'data-screen-state': running ? 'running' : 'idle',
+      },
+      body,
+      running && !imageError ? h('span', { className: 'dsvmb_screenLive' }, t('screen.live')) : null)
+    }
+
+    function SessionVmDashboard({ t, sessionId, vmStore, snapshot }) {
+      const snap = snapshot ?? EMPTY_SESSION_SNAPSHOT
+      const data = snap.data
+      const backends = Array.isArray(data?.backends) ? data.backends : []
+      const vms = sessionMachines(data, sessionId)
+      const pointerList = Array.isArray(data?.pointer_feedback) ? data.pointer_feedback.filter(Boolean) : []
+      const runningCount = vms.filter(vm => vm.state === 'running').length
+      const fallbackVm = vms.find(vm => runningOrPaused(vm)) ?? vms[0] ?? null
+      const [busy, setBusy] = useState('')
+      const [confirmDeleteId, setConfirmDeleteId] = useState('')
+      const [actionError, setActionError] = useState(null)
+      const [backendBusy, setBackendBusy] = useState(false)
+      const [inputText, setInputText] = useState('')
+      const [captureTick, setCaptureTick] = useState(0)
+      const now = useNow(1000)
+      const selected = vms.find(vm => vm.id === snap.selectedVmId) ?? fallbackVm
+      useEffect(() => { setConfirmDeleteId('') }, [selected?.id])
+      const caps = selected ? vmCapabilities(selected, backends) : {}
+      const pointer = selected
+        ? pointerList.find(item => item?.vm_id === selected.id) ?? null
+        : null
+      const inputAvailable = caps.input !== undefined && caps.input !== 'none'
+      const canCapture = caps.screenshot !== undefined && caps.screenshot !== 'none'
+      const selectedExpired = selected?.expired === true
+        || (typeof selected?.remaining_seconds === 'number' && selected.remaining_seconds <= 0)
+
+      const act = async (vm, action, extra) => {
+        if (!vm || busy !== '') return false
+        setBusy(`${vm.id}:${action}`)
+        setActionError(null)
+        try {
+          await submitVmAction(vmStore, sessionId, vm, action, extra)
+          return true
+        } catch (failure) {
+          setActionError(String(failure?.message ?? failure))
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+      const pickBackend = async value => {
+        if (backendBusy || typeof value !== 'string' || value === '') return
+        setBackendBusy(true)
+        setActionError(null)
+        try {
+          await postBackendUse({ session: sessionId, backend: value })
+          await vmStore.refresh(sessionId, true)
+        } catch (failure) {
+          setActionError(String(failure?.message ?? failure))
+        } finally {
+          setBackendBusy(false)
+        }
+      }
+      const followGlobal = async () => {
+        if (backendBusy) return
+        setBackendBusy(true)
+        setActionError(null)
+        try {
+          await postBackendUse({ session: sessionId, clear: true })
+          await vmStore.refresh(sessionId, true)
+        } catch (failure) {
+          setActionError(String(failure?.message ?? failure))
+        } finally {
+          setBackendBusy(false)
+        }
+      }
+      const sendText = async () => {
+        if (!selected || inputText === '' || busy !== '') return
+        if (await act(selected, 'input', { input: { text: inputText } })) setInputText('')
+      }
+
+      const capture = async vm => {
+        setCaptureTick(Date.now())
+        await vmStore.refresh(sessionId, true)
+      }
+
+      const actionButtons = []
+      if (selected) {
+        const running = selected.state === 'running'
+        const resumable = selected.state === 'paused' || selected.state === 'saved'
+        if (running) {
+          actionButtons.push(h('button', {
+            key: 'pause', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '',
+            title: t('action.pause_hint'),
+            onClick: () => void act(selected, 'pause'),
+          }, t('action.pause')))
+          actionButtons.push(h('button', {
+            key: 'stop', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '',
+            title: t('action.stop_hint'),
+            onClick: () => void act(selected, 'stop'),
+          }, t('action.stop')))
+          actionButtons.push(h('button', {
+            key: 'shutdown', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '',
+            title: t('action.shutdown_hint'),
+            onClick: () => void act(selected, 'shutdown'),
+          }, t('action.shutdown')))
+        } else if (resumable) {
+          actionButtons.push(h('button', {
+            key: 'resume', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '' || selectedExpired,
+            onClick: () => void act(selected, 'resume'),
+          }, t('action.resume')))
+          actionButtons.push(h('button', {
+            key: 'stop', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '',
+            title: t('action.stop_hint'),
+            onClick: () => void act(selected, 'stop'),
+          }, t('action.stop')))
+        } else {
+          actionButtons.push(h('button', {
+            key: 'start', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '' || selectedExpired,
+            onClick: () => void act(selected, 'start'),
+          }, t('action.start')))
+        }
+        if (canCapture) {
+          actionButtons.push(h('button', {
+            key: 'capture', type: 'button', className: 'dsvmb_btn dsvmb_btnBig', disabled: busy !== '',
+            onClick: () => void capture(selected),
+          }, t('action.capture')))
+        }
+        if (confirmDeleteId === selected.id) {
+          actionButtons.push(h('button', {
+            key: 'delete-confirm', type: 'button', className: 'dsvmb_btn dsvmb_btnBig',
+            'data-tone': 'danger', disabled: busy !== '',
+            title: t('action.delete_hint'),
+            onClick: () => { setConfirmDeleteId(''); void act(selected, 'delete') },
+          }, t('action.delete_confirm')))
+          actionButtons.push(h('button', {
+            key: 'delete-cancel', type: 'button', className: 'dsvmb_btn dsvmb_btnBig',
+            disabled: busy !== '',
+            onClick: () => setConfirmDeleteId(''),
+          }, t('action.cancel')))
+        } else {
+          actionButtons.push(h('button', {
+            key: 'delete', type: 'button', className: 'dsvmb_btn dsvmb_btnBig',
+            'data-tone': 'danger', disabled: busy !== '', title: t('action.delete_hint'),
+            onClick: () => setConfirmDeleteId(selected.id),
+          }, t('action.delete')))
+        }
+      }
+
+      const header = h('header', { className: 'dsvmb_svHead' },
+        h('div', { className: 'dsvmb_svHeading' },
+          h('span', { className: 'dsvmb_svMark' }, h(VmMark, { size: 24 })),
+          h('div', null,
+            h('h2', { className: 'dsvmb_svTitle' }, t('view.title')),
+            h('p', { className: 'dsvmb_svSub' }, t('view.subtitle')))),
+        h('div', { className: 'dsvmb_svHeadMeta' },
+          h('label', { className: 'dsvmb_svBackend' },
+            h('span', null, t('backend.session_label')),
+            h('select', {
+              className: 'dsvmb_select',
+              'aria-label': t('backend.session_label'),
+              value: data?.backend?.id ?? '',
+              disabled: backendBusy || backends.length === 0,
+              onChange: event => void pickBackend(event.target.value),
+            }, backends.map(entry => h('option', { key: entry.id, value: entry.id },
+              backendName(entry, backends, t))))),
+          data?.backend_source ? h('span', { className: 'dsvmb_srcBadge' },
+            backendSourceLabel(data.backend_source, t)) : null,
+          data?.backend_source === 'session'
+            ? h('button', {
+                type: 'button', className: 'dsvmb_btn',
+                disabled: backendBusy,
+                onClick: () => void followGlobal(),
+              }, t('backend.follow_global'))
+            : null,
+          h('button', {
+            type: 'button', className: 'dsvmb_btn',
+            disabled: snap.loading,
+            onClick: () => void vmStore.refresh(sessionId, true),
+          }, t('action.refresh'))))
+
+      let body
+      if (data === null && snap.error) {
+        body = h('div', { className: 'dsvmb_svEmpty', role: 'alert' },
+          h('h3', { className: 'dsvmb_svEmptyTitle' }, t('error.title')),
+          h('p', { className: 'dsvmb_svEmptyHint' }, snap.error),
+          h('button', {
+            type: 'button', className: 'dsvmb_btn dsvmb_btnBig',
+            onClick: () => void vmStore.refresh(sessionId, true),
+          }, t('action.retry')))
+      } else if (data === null) {
+        body = h('div', { className: 'dsvmb_empty' }, t('loading'))
+      } else if (vms.length === 0) {
+        body = h('div', { className: 'dsvmb_svEmpty' },
+          h('span', { className: 'dsvmb_svEmptyMark' }, h(VmMark, { size: 36 })),
+          h('h3', { className: 'dsvmb_svEmptyTitle' }, t('view.empty_title')),
+          h('p', { className: 'dsvmb_svEmptyHint' }, t('view.empty_hint')))
+      } else {
+        body = h('div', { className: 'dsvmb_svBody' },
+          h('aside', { className: 'dsvmb_svRail', 'aria-label': t('view.machines') },
+            h('div', { className: 'dsvmb_svRailHead' },
+              h('span', null, t('view.machines')),
+              h('span', { className: 'dsvmb_svCount' }, String(vms.length))),
+            vms.map(vm => h('button', {
+              key: vm.id, type: 'button',
+              className: 'dsvmb_svItem',
+              'data-selected': selected?.id === vm.id,
+              'aria-pressed': selected?.id === vm.id,
+              onClick: () => { if (typeof vmStore.selectVm === 'function') vmStore.selectVm(sessionId, vm.id) },
+            },
+            h(StateDot, { state: vm.state }),
+            h('span', { className: 'dsvmb_svItemBody' },
+              h('span', { className: 'dsvmb_svItemName', title: vm.name }, vm.name),
+              h('span', { className: 'dsvmb_svItemMeta' },
+                `${stateLabel(t, vm.state)} · ${backendName(vm.backend, backends, t)}`))))),
+          selected ? h('main', { className: 'dsvmb_svStage' },
+            h('div', { className: 'dsvmb_svStageHead' },
+              h('div', null,
+                h('div', { className: 'dsvmb_svName' }, selected.name),
+                h('div', { className: 'dsvmb_svMeta' },
+                  h(StateDot, { state: selected.state }),
+                  h('span', null, stateLabel(t, selected.state)),
+                  h('span', { className: 'dsvmb_badge', 'data-kind': selected.disposition },
+                    selected.disposition === 'sandbox' ? t('label.sandbox') : t('label.persistent')),
+                  h('span', { className: 'dsvmb_badge', title: t('right.backend_note') },
+                    backendName(selected.backend, backends, t)),
+                  selected.disposition === 'sandbox'
+                    ? h('span', { className: 'dsvmb_svCountdown' },
+                        t('label.remaining_inline'),
+                        h('span', { className: 'dsvmb_num' },
+                          selectedExpired ? '---' : formatSeconds(
+                            typeof selected.remaining_seconds === 'number'
+                              ? selected.remaining_seconds - (Date.now() - now) / 1000
+                              : undefined,
+                          )))
+                    : h('span', { className: 'dsvmb_svCountdown' }, t('label.no_expiry'))),
+                h('span', { className: 'dsvmb_mono dsvmb_svId' }, selected.id))),
+            h(VmScreen, {
+              vm: selected, t, backends, now,
+              pointerFeedback: pointer,
+              nonce: captureTick || snap.receivedAt || 0,
+              interactive: true, busy: busy !== '',
+              onInput: input => void act(selected, 'input', { input }),
+            }),
+            h('div', { className: 'dsvmb_svControls' }, actionButtons),
+            inputAvailable
+              ? h(React.Fragment, null,
+                  runningOrPaused(selected)
+                    ? h('div', { className: 'dsvmb_svHint' },
+                        caps.input === 'full' ? t('screen.click_hint') : t('screen.keyboard_only'))
+                    : null,
+                  h('div', { className: 'dsvmb_svInputRow' },
+                    h('label', { className: 'dsvmb_svInputLabel', htmlFor: 'dsvmb-session-input' },
+                      t('view.input_label')),
+                    h('form', {
+                      className: 'dsvmb_svInputForm',
+                      onSubmit: event => {
+                        event.preventDefault()
+                        void sendText()
+                      },
+                    },
+                    h('input', {
+                      id: 'dsvmb-session-input',
+                      className: 'dsvmb_svInput',
+                      type: 'text',
+                      value: inputText,
+                      placeholder: t('view.input_placeholder'),
+                      autoComplete: 'off',
+                      spellCheck: false,
+                      disabled: selected.state !== 'running' || busy !== '',
+                      onChange: event => setInputText(event.target.value),
+                    }),
+                    h('button', {
+                      type: 'submit',
+                      className: 'dsvmb_btn dsvmb_btnBig',
+                      disabled: selected.state !== 'running' || busy !== '' || inputText === '',
+                    }, t('view.input_send'))),
+                    h('div', { className: 'dsvmb_svKeys' },
+                      [['enter', t('view.key_enter')], ['esc', t('view.key_esc')], ['tab', t('view.key_tab')]]
+                        .map(([key, label]) => h('button', {
+                          key, type: 'button', className: 'dsvmb_btn',
+                          disabled: selected.state !== 'running' || busy !== '',
+                          onClick: () => void act(selected, 'input', { input: { key } }),
+                        }, label)))))
+              : h('div', { className: 'dsvmb_svHint' }, t('screen.input_unavailable')))
+            : null)
+      }
+
+      return h('section', { className: 'dsvmb_svRoot' },
+        header,
+        actionError !== null
+          ? h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${actionError}`)
+          : null,
+        snap.error && data !== null
+          ? h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${snap.error}`)
+          : null,
+        data?.backend?.available === false
+          ? h('div', { className: 'dsvmb_warn' },
+              h('span', { className: 'dsvmb_mono' }, data.backend.id ?? '---'),
+              ' — ',
+              data.backend.reason ?? t('label.available'))
+          : null,
+        body)
+    }
+
+    function runningOrPaused(vm) {
+      return vm?.state === 'running' || vm?.state === 'paused'
+    }
+
+    function SessionVmView(props) {
+      const snapshot = useSessionVm(props.vmStore, props.sessionId)
+      return h(SessionVmDashboard, { ...props, snapshot })
+    }
+
+    function VmSidebarPanel({ t, sessionId, vmStore, snapshot }) {
+      const snap = snapshot ?? EMPTY_SESSION_SNAPSHOT
+      const data = snap.data
+      const backends = Array.isArray(data?.backends) ? data.backends : []
+      const vms = sessionMachines(data, sessionId)
+      const pointerList = Array.isArray(data?.pointer_feedback) ? data.pointer_feedback.filter(Boolean) : []
+      const runningCount = vms.filter(vm => vm.state === 'running').length
+      const fallbackVm = vms.find(vm => runningOrPaused(vm)) ?? vms[0] ?? null
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [backendBusy, setBackendBusy] = useState(false)
+      const now = useNow(1000)
+      const selected = vms.find(vm => vm.id === snap.selectedVmId) ?? fallbackVm
+      const pointer = selected
+        ? pointerList.find(item => item?.vm_id === selected.id) ?? null
+        : null
+
+      const act = async (vm, action, extra) => {
+        if (!vm || busy !== '') return
+        setBusy(`${vm.id}:${action}`)
+        setError(null)
+        try {
+          await submitVmAction(vmStore, sessionId, vm, action, extra)
+        } catch (failure) {
+          setError(String(failure?.message ?? failure))
+        } finally {
+          setBusy('')
+        }
+      }
+      const pickBackend = async value => {
+        if (backendBusy || typeof value !== 'string' || value === '') return
+        setBackendBusy(true)
+        setError(null)
+        try {
+          await postBackendUse({ session: sessionId, backend: value })
+          await vmStore.refresh(sessionId, true)
+        } catch (failure) {
+          setError(String(failure?.message ?? failure))
+        } finally {
+          setBackendBusy(false)
+        }
+      }
+      const followGlobal = async () => {
+        if (backendBusy) return
+        setBackendBusy(true)
+        setError(null)
+        try {
+          await postBackendUse({ session: sessionId, clear: true })
+          await vmStore.refresh(sessionId, true)
+        } catch (failure) {
+          setError(String(failure?.message ?? failure))
+        } finally {
+          setBackendBusy(false)
+        }
+      }
+
+      const quickActions = []
+      if (selected) {
+        if (selected.state === 'running') {
+          quickActions.push(h('button', {
+            key: 'pause', type: 'button', className: 'dsvmb_btn', disabled: busy !== '',
+            title: t('action.pause_hint'),
+            onClick: () => void act(selected, 'pause'),
+          }, t('action.pause')))
+          quickActions.push(h('button', {
+            key: 'stop', type: 'button', className: 'dsvmb_btn', disabled: busy !== '',
+            title: t('action.stop_hint'),
+            onClick: () => void act(selected, 'stop'),
+          }, t('action.stop')))
+          quickActions.push(h('button', {
+            key: 'shutdown', type: 'button', className: 'dsvmb_btn', disabled: busy !== '',
+            title: t('action.shutdown_hint'),
+            onClick: () => void act(selected, 'shutdown'),
+          }, t('action.shutdown')))
+        } else if (selected.state === 'paused' || selected.state === 'saved') {
+          quickActions.push(h('button', {
+            key: 'resume', type: 'button', className: 'dsvmb_btn',
+            disabled: busy !== '' || selected.expired === true,
+            onClick: () => void act(selected, 'resume'),
+          }, t('action.resume')))
+          quickActions.push(h('button', {
+            key: 'stop', type: 'button', className: 'dsvmb_btn', disabled: busy !== '',
+            title: t('action.stop_hint'),
+            onClick: () => void act(selected, 'stop'),
+          }, t('action.stop')))
+        } else {
+          quickActions.push(h('button', {
+            key: 'start', type: 'button', className: 'dsvmb_btn',
+            disabled: busy !== '' || selected.expired === true,
+            onClick: () => void act(selected, 'start'),
+          }, t('action.start')))
+        }
+      }
+
+      const header = h('header', { className: 'dsvmb_sideHead' },
+        h('div', { className: 'dsvmb_sideHeading' },
+          h(VmMark, { size: 18 }),
+          h('h2', { className: 'dsvmb_sideTitle' }, t('right.title'))),
+        h('button', {
+          type: 'button', className: 'dsvmb_btn', disabled: snap.loading,
+          onClick: () => void vmStore.refresh(sessionId, true),
+        }, t('action.refresh')))
+      if (data === null) {
+        return h('section', { className: 'dsvmb_side' },
+          header,
+          error !== null
+            ? h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${error}`)
+            : null,
+          snap.error
+            ? h(React.Fragment, null,
+                h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${snap.error}`),
+                h('div', { className: 'dsvmb_sideEmpty' },
+                  h('button', {
+                    type: 'button', className: 'dsvmb_btn',
+                    onClick: () => void vmStore.refresh(sessionId, true),
+                  }, t('action.retry'))))
+            : h('div', { className: 'dsvmb_sideEmpty' }, t('loading')))
+      }
+      return h('section', { className: 'dsvmb_side' },
+        header,
+        error !== null
+          ? h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${error}`)
+          : null,
+        snap.error
+          ? h('div', { className: 'dsvmb_error', role: 'alert' }, `${t('error.title')}: ${snap.error}`)
+          : null,
+        h('div', { className: 'dsvmb_sideField' },
+          h('span', { className: 'dsvmb_sideLabel' }, t('right.backend')),
+          h('div', { className: 'dsvmb_sideBackendRow' },
+            h('select', {
+              className: 'dsvmb_select',
+              'aria-label': t('right.backend'),
+              value: data?.backend?.id ?? '',
+              disabled: backendBusy || backends.length === 0,
+              onChange: event => void pickBackend(event.target.value),
+            }, backends.map(entry => h('option', { key: entry.id, value: entry.id },
+              backendName(entry, backends, t)))),
+            data?.backend_source ? h('span', { className: 'dsvmb_srcBadge' },
+              backendSourceLabel(data.backend_source, t)) : null),
+          data?.backend_source === 'session'
+            ? h('button', {
+                type: 'button', className: 'dsvmb_btn',
+                disabled: backendBusy,
+                onClick: () => void followGlobal(),
+              }, t('backend.follow_global'))
+            : null,
+          h('span', { className: 'dsvmb_svHint' }, t('right.backend_note'))),
+        h('div', { className: 'dsvmb_sideStats' },
+          h('div', { className: 'dsvmb_stat' },
+            h('span', { className: 'dsvmb_statValue' }, String(vms.length)),
+            h('span', { className: 'dsvmb_statLabel' }, t('right.total'))),
+          h('div', { className: 'dsvmb_stat' },
+            h('span', { className: 'dsvmb_statValue' }, String(runningCount)),
+            h('span', { className: 'dsvmb_statLabel' }, t('right.running')))),
+        vms.length === 0
+          ? h('div', { className: 'dsvmb_sideEmpty' }, t('right.empty'))
+          : h(React.Fragment, null,
+              h('div', { className: 'dsvmb_sideVmList', role: 'group', 'aria-label': t('right.machines') },
+                vms.map(vm => h('button', {
+                  key: vm.id, type: 'button', className: 'dsvmb_sideVm',
+                  'data-selected': selected?.id === vm.id,
+                  'aria-pressed': selected?.id === vm.id,
+                  title: vm.name,
+                  onClick: () => { if (typeof vmStore.selectVm === 'function') vmStore.selectVm(sessionId, vm.id) },
+                }, h(StateDot, { state: vm.state }), h('span', { className: 'dsvmb_sideVmName' }, vm.name)))),
+              selected
+                ? h('div', { className: 'dsvmb_sidePreview' },
+                    h('div', { className: 'dsvmb_sidePreviewHead' },
+                      h('span', { className: 'dsvmb_sideVmTitle', title: selected.name }, selected.name),
+                      h('span', { className: 'dsvmb_svMeta' },
+                        h(StateDot, { state: selected.state }),
+                        h('span', null, stateLabel(t, selected.state)))),
+                    h(VmScreen, {
+                      vm: selected, t, backends, now,
+                      pointerFeedback: pointer,
+                      nonce: snap.receivedAt || 0,
+                    }),
+                    h('div', { className: 'dsvmb_svMeta' },
+                      h('span', { className: 'dsvmb_badge', 'data-kind': selected.disposition },
+                        selected.disposition === 'sandbox' ? t('label.sandbox') : t('label.persistent')),
+                      h('span', { className: 'dsvmb_badge', title: t('right.backend_note') },
+                        backendName(selected.backend, backends, t)),
+                      selected.disposition === 'sandbox'
+                        ? h('span', { className: 'dsvmb_svCountdown' },
+                            t('label.remaining_inline'),
+                            h('span', { className: 'dsvmb_num' },
+                              selected.expired === true ? '---' : formatSeconds(
+                                typeof selected.remaining_seconds === 'number'
+                                  ? selected.remaining_seconds - (Date.now() - now) / 1000
+                                  : undefined,
+                              )))
+                        : null),
+                    h('div', { className: 'dsvmb_rowActions' }, quickActions))
+                : null))
+    }
+
+    function VmSidebarTab(props) {
+      const snapshot = useSessionVm(props.vmStore, props.sessionId)
+      return h(VmSidebarPanel, { ...props, snapshot })
+    }
+
+    function VmHeaderButton({ t, sessionId, vmStore, onOpen }) {
+      const snapshot = useSessionVm(vmStore, sessionId)
+      const vms = sessionMachines(snapshot.data, sessionId)
+      const running = vms.filter(vm => vm.state === 'running').length
+      const loaded = snapshot.data !== null
+      const failed = Boolean(snapshot.error)
+      const title = failed
+        ? `${t('header.open')} · ${loaded ? `${running}/${vms.length} · ` : ''}${t('error.title')}: ${snapshot.error}`
+        : loaded
+          ? `${t('header.open')} · ${running}/${vms.length}`
+          : t('header.open')
+      return h('button', {
+        type: 'button',
+        className: 'dsvmb_hdrBtn',
+        'data-active': running > 0 && !failed,
+        'data-error': failed ? 'true' : undefined,
+        title,
+        'aria-label': title,
+        onClick: () => { if (typeof onOpen === 'function') onOpen() },
+      },
+      h('span', { className: 'dsvmb_hdrIcon' }, h(VmMark, { size: 15 })),
+      h('span', { className: 'dsvmb_hdrBadge' }, failed ? '!' : loaded ? `${running}/${vms.length}` : '…'))
+    }
+
+    function VmEnvRow({ t, sessionId, vmStore, kind, onOpen, dismissOverlay }) {
+      const snapshot = useSessionVm(vmStore, sessionId)
+      const data = snapshot.data
+      const vms = sessionMachines(data, sessionId)
+      const running = vms.filter(vm => vm.state === 'running').length
+      const failed = Boolean(snapshot.error)
+      let label = ''
+      let value = '…'
+      let title = ''
+      if (kind === 'machines') {
+        label = t('env.machines')
+        value = data === null ? '…' : String(vms.length)
+        title = `${label} · ${vms.length}`
+      } else if (kind === 'running') {
+        label = t('env.running')
+        value = data === null ? '…' : String(running)
+        title = `${label} · ${running}/${vms.length}`
+      } else {
+        label = t('env.backend')
+        value = data?.backend ? backendName(data.backend, data.backends, t) : '…'
+        title = data?.backend
+          ? `${label} · ${value} · ${backendSourceLabel(data.backend_source, t)}`
+          : label
+      }
+      if (failed) {
+        value = '!'
+        title = `${label} · ${t('error.title')}: ${snapshot.error}`
+      } else {
+        title = `${title} · ${t('env.open_hint')}`
+      }
+      return h('div', {
+        'data-session-panel-row': '',
+        'data-vm-bridge-row': kind,
+      },
+      h('button', {
+        type: 'button',
+        'data-row-part': 'body',
+        title,
+        onClick: () => {
+          if (typeof dismissOverlay === 'function') dismissOverlay()
+          if (typeof onOpen === 'function') onOpen()
+        },
+      },
+      h('span', { 'data-row-part': 'icon', 'aria-hidden': 'true' }, h(VmMark, { size: 16 })),
+      h('span', { 'data-row-part': 'content' }, label)),
+      h('span', {
+        'data-row-part': 'trailing',
+        className: 'dsvmb_envValue',
+        'data-error': failed ? 'true' : undefined,
+      }, value))
+    }
+
     function SidebarEntry() {
       return h(VmMark, { size: 18 })
     }
@@ -1238,13 +2319,30 @@ window.__ModuleLoader__.load({
         GrantsTab,
         AuditTab,
         VmMark,
+        VmScreen,
+        SessionVmView,
+        SessionVmDashboard,
+        VmSidebarPanel,
+        VmSidebarTab,
+        VmHeaderButton,
+        VmEnvRow,
         pointerOverlayPosition,
+        guestPointFromPointer,
+        vmCapabilities,
+        sessionMachines,
+        backendName,
+        backendSourceLabel,
+        createVmStore,
         capabilityValueText,
         backendCapabilitySummary,
         formatSeconds,
         formatBytes,
         TABS,
         PANEL_ID,
+        SESSION_VIEW_ID,
+        RIGHT_TAB_KIND,
+        RIGHT_TAB_ID,
+        ENV_ROW_IDS,
         dictionaries: { zh, en },
       },
       apply(ctx) {
@@ -1252,6 +2350,7 @@ window.__ModuleLoader__.load({
         installStyles(ctx)
 
         const t = ctx.locale.bind(NS)
+        const vmStore = createVmStore()
 
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
@@ -1268,6 +2367,79 @@ window.__ModuleLoader__.load({
           label: () => t('panel.title'),
         }, SidebarEntry)), 'vm-bridge client: sidebar entry')
 
+        // Top conversation View: one full-size, per-Session VM console.
+        ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: SESSION_VIEW_ID,
+          order: 20,
+          locale: NS,
+          label: () => t('view.tab'),
+          inject: () => ({ t, vmStore }),
+        }, SessionVmView)), 'vm-bridge client: session view')
+
+        // Right Sidebar tab and the compact entries around the conversation.
+        // These services are optional in the client frame and are reached
+        // through ctx.inject so the rest of the plugin still activates without
+        // them.
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['sidebarRightTabs', 'sidebarRight'], scope => {
+            const openVmTab = () => {
+              try {
+                scope.sidebarRight.openTab(RIGHT_TAB_KIND)
+              } catch {
+                // A closed or unavailable right Sidebar must not break the page.
+              }
+            }
+
+            scope.effect(() => scope.sidebarRightTabs.register({
+              id: RIGHT_TAB_ID,
+              kind: RIGHT_TAB_KIND,
+              priority: 'extension',
+              title: () => t('right.title'),
+              guide: [{
+                id: RIGHT_TAB_KIND,
+                order: 80,
+                title: () => t('right.title'),
+                description: () => t('right.description'),
+                icon: VmMark,
+              }],
+            }), 'vm-bridge client: right tab type')
+
+            scope.effect(() => scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
+              name: 'sidebar.right.pane.tab',
+              key: RIGHT_TAB_ID,
+              locale: NS,
+              inject: () => ({ t, vmStore }),
+            }, VmSidebarTab)), 'vm-bridge client: right status tab')
+
+            scope.effect(() => scope.slots.inject('conversation.session.header.utilities', () =>
+              scope.slots.register({
+                name: 'conversation.session.header.utilities',
+                id: 'vm-bridge-open',
+                order: 33,
+                locale: NS,
+                label: () => t('header.open'),
+                inject: () => ({ t, vmStore, onOpen: openVmTab }),
+              }, VmHeaderButton)), 'vm-bridge client: header status button')
+
+            const envRows = [
+              ['machines', ENV_ROW_IDS.machines, 50],
+              ['running', ENV_ROW_IDS.running, 51],
+              ['backend', ENV_ROW_IDS.backend, 52],
+            ]
+            for (const [kind, id, order] of envRows) {
+              scope.effect(() => scope.slots.inject('conversation.session.panel.environment.row', () =>
+                scope.slots.register({
+                  name: 'conversation.session.panel.environment.row',
+                  id,
+                  order,
+                  locale: NS,
+                  inject: () => ({ t, vmStore, kind, onOpen: openVmTab }),
+                }, VmEnvRow)), `vm-bridge client: environment row ${kind}`)
+            }
+          })
+        }
+
         // Read-only diagnostic provider: its presence proves the Client half
         // activated, and it reports what this plugin registered. It never changes
         // runtime state.
@@ -1276,8 +2448,8 @@ window.__ModuleLoader__.load({
             manifest: {
               id: 'VmBridge',
               description:
-                'Virtual-machine panel status: the sidebar entry, the main panel key, the tab set '
-                + 'and the Host routes this plugin uses.',
+                'Virtual-machine UI status: the sidebar/main/right/conversation seats, environment '
+                + 'rows, active per-session backend summary and Host routes used by the plugin.',
               methods: [
                 {
                   name: 'status',
@@ -1312,6 +2484,10 @@ window.__ModuleLoader__.load({
               }
               const mainSeats = seats('main')
               const sidebarSeats = seats('sidebar.panellist')
+              const viewSeats = seats('conversation.view')
+              const environmentSeats = seats('conversation.session.panel.environment.row')
+              const rightTabSeats = seats('sidebar.right.pane.tab')
+              const utilitySeats = seats('conversation.session.header.utilities')
               const seated = (list, field, value) =>
                 list === null ? null : list.some(entry => entry[field] === value)
               return {
@@ -1326,7 +2502,12 @@ window.__ModuleLoader__.load({
                   '/vm-bridge/screenshot/stream',
                   '/vm-bridge/action',
                   '/vm-bridge/backend/setup',
+                  '/vm-bridge/backend/use',
                 ],
+                conversationViewId: SESSION_VIEW_ID,
+                rightTabId: RIGHT_TAB_ID,
+                rightTabKind: RIGHT_TAB_KIND,
+                environmentRowIds: Object.values(ENV_ROW_IDS),
                 localeNamespace: NS,
                 seats: {
                   main: mainSeats,
@@ -1334,6 +2515,14 @@ window.__ModuleLoader__.load({
                   sidebar: sidebarSeats,
                   sidebarSeated:
                     seated(sidebarSeats, 'id', PANEL_ID) ?? seated(sidebarSeats, 'key', PANEL_ID),
+                  conversationView: viewSeats,
+                  conversationViewSeated: seated(viewSeats, 'id', SESSION_VIEW_ID),
+                  environmentRows: environmentSeats,
+                  environmentRowsSeated: Object.values(ENV_ROW_IDS).every(id => seated(environmentSeats, 'id', id)),
+                  rightTab: rightTabSeats,
+                  rightTabSeated: seated(rightTabSeats, 'key', RIGHT_TAB_ID),
+                  headerUtilities: utilitySeats,
+                  headerUtilitySeated: seated(utilitySeats, 'id', 'vm-bridge-open'),
                 },
               }
             },

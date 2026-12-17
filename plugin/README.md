@@ -6,13 +6,14 @@ design contract.
 
 ## What this row does
 
-* **20 session-scoped tools** (`vm_create` … `vm_privilege_elevate`). Every call
+* **23 session-scoped tools** (`vm_create` … `vm_privilege_elevate`). Every call
   carries a mandatory `purpose`, which the UI shows and the audit trail keeps.
 * **`vmBridge` session projection** folding this session's VM tool activity, so
   the sidebar can show what the agent is doing without extra round trips.
-* **`/vm-bridge/*` routes** for the management pages: state, PNG screenshots,
-  UI actions and backend setup. They require the authenticated browser session;
-  a tool call cannot use them.
+* **`/vm-bridge/*` routes** for the management pages and session consoles: state
+  (including a compact session-only projection), PNG screenshots, UI actions,
+  input and backend setup/selection. They require the authenticated browser
+  session; a tool call cannot use them.
 * **Sandbox janitor**: a periodic sweep that destroys expired sandboxes even when
   no VM command runs.
 * **`delegate` elevation**: replays a refused command through the harness shell,
@@ -35,6 +36,13 @@ to the kernel's `--extra key=value` / `--extra key` flags. Capability difference
 (for example VirtualBox keyboard-only input until its VNC extension pack is
 detected, or a Windows Sandbox without screen capture) are reported by the
 kernel and shown in the backend page rather than hidden.
+
+Backend extensions use two generic session-scoped tools instead of growing this
+table per vendor: `vm_backend_operations` lists the extra operations (and JSON
+schemas) a loaded native backend advertises, and `vm_backend_call` runs one.
+The Host passes both through the same `vmbridge backend operations/call` CLI
+command, so the kernel enforces availability, privileges and audit. See
+`kernel/docs/ARCHITECTURE.md` for the C ABI.
 
 ## Backend setup in the UI
 
@@ -64,6 +72,48 @@ kernel stores it in its credential store), strips `command` fields from errors
 and redacts the token from every response; it is never included in page state,
 logs or returned data. The equivalent kernel CLI command
 `vmbridge setup --backend <id>` still works.
+
+## Session-level GUIs
+
+Four DSH seats share one session-scoped store (`createVmStore`), so they always
+reflect the same backend choice and the same visible machines:
+
+* **Big session view** — a `conversation.view` tab labelled “虚拟机” / “Virtual
+  machines” (order 20). It lists only machines this Session may see, shows the
+  selected machine on a large live screen, and provides start/pause/resume/stop/
+  shutdown/capture/delete plus a text-and-key composer. Clicking the screen maps
+  the letterboxed image back to guest pixels and sends pointer input through the
+  same authenticated Host route as AI tool calls. Input capability and backend
+  availability are checked before the controls are enabled.
+* **Right sidebar status tab** — a registered `sidebar.right.pane.tab` kind with
+  a small live preview, total/running counts, machine chips, quick power actions
+  and the same per-session backend selector.
+* **Header utility** — a compact `running/total` button
+  (`conversation.session.header.utilities`, order 33) that opens the right
+  sidebar status tab.
+* **Environment monitor rows** — three compact rows in the built-in Environment
+  popover (`conversation.session.panel.environment.row`, orders 50–52): total
+  machines, running machines and the effective session backend. Clicking a row
+  opens the right sidebar tab; none of them replaces a shipped row.
+
+The session store polls the compact state projection every five seconds while a
+session seat is mounted and stops when the last one unmounts. The older
+management panel keeps its full state response (all VMs, presets, grants and
+audit). Screens use the existing authenticated screenshot WebSocket for running
+machines, with the HTTP screenshot route as fallback.
+
+## Per-session and per-operation backends
+
+The backend precedence is: explicit operation override (`--backend` on VM
+creation, or the `backend` argument of the `vm_create` tool) → the Session's
+choice (`vm_backend_use` / `vmbridge backend use`) → the global active backend
+→ the built-in default. The Session choice is stored in kernel state, not in
+the browser, so CLI, MCP and plugin tools in the same Session agree on it while
+another Session can keep a different default. `vm_backend_use` accepts `backend`
+or `clear`; the right sidebar and big view show whether the effective backend
+comes from this Session or from the global default, and offer “follow global
+default” to clear the override. Existing VMs keep their own recorded backend and
+remain operable after the default changes.
 
 ## Live preview
 
@@ -140,10 +190,12 @@ The row accepts (all optional):
 ## Verification
 
 ```
-VMBRIDGE_KERNEL=<path-to-vmbridge.exe> node --test plugin/test/host.test.mjs
+VMBRIDGE_KERNEL=<path-to-vmbridge.exe> node --test plugin/test/host.test.mjs plugin/test/render.test.mjs plugin/test/screenshot-stream.test.mjs
 ```
 
 Covers the tool table, the drift check against the kernel's MCP catalog, the
 projection fold, argument translation, a real tool call through the mock backend,
-the command/route registrations, and the backend setup route (validation, setup
-command construction, success/error envelopes and token redaction).
+command/route registrations, backend setup, session backend selection and input
+validation/recording, the new GUI seats’ registration and server rendering
+(live screen, controls, sidebar, header count and environment rows), pointer
+mapping, and the screenshot WebSocket.

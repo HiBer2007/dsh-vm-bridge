@@ -14,6 +14,7 @@ const std::set<std::string>& common_switch_names() {
       "version", "keep-disk", "no-wipe", "pretty", "start", "immediate",
       "available-only", "include-unavailable", "stream", "sandbox",
       "privilege-elevated", "as-user", "insecure", "overwrite", "double",
+      "clear",
   };
   return kSwitches;
 }

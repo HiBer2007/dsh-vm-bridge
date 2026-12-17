@@ -596,3 +596,70 @@ letterbox 坐标映射、handle 控制消息、真实 mock VM 输入→state poi
 与表头键断言，修正 grant 范围断言）；kernel `unit`+`mcp_client` 通过；
 手工核对 `help`/`--lang zh-CN` 输出对齐与全部 smoke token；未运行含
 UAC 往返的 `cli_smoke`。
+
+### 会话级虚拟机 GUI 与会话/逐操作后端选择（2026-12-17）
+
+**需求**：顶部会话视图需要一块大的虚拟机 GUI（实时画面、监视、启停/暂停/
+恢复/删除、直接鼠标点击与文字键盘输入）；右侧栏需要状态 + 实时预览；
+对话区环境弹层需要虚拟机数、运行数、会话后端三条监视；Kernel、MCP、DSH
+插件必须同时支持按会话选择默认后端，以及单次操作显式指定不同后端。
+
+**Kernel**：
+
+- 新增 `context.sessionBackendId()` 与 `globalBackendId()`，`backend(override)`
+  按“显式操作覆盖 → 会话 meta → 全局 meta → 内置默认”解析，并在结果中
+  返回来源 `override/session/global/default`；未知后端仍报 `INVALID_ARGUMENT`。
+- 新增 `vmbridge backend use <id> [--backend <id>]` 与 `--clear`，仅修改调用
+  会话的 `session_backend:<session>` meta；`status`、`backend list`、
+  `backend status` 报告有效后端、来源、全局值与会话值。`vm create --backend`
+  的逐次覆盖保持不变，已有 VM 继续使用自己记录的 backend。
+- MCP 新增 `vm_backend_use`（`backend`/`clear` + 必填 `purpose`），工具总数
+  21；`vm_list` 支持 `backend` 过滤，`vm_create.backend` 说明改为会话默认覆盖。
+
+**Host（`plugin/index.js`）**：新增 `POST /vm-bridge/backend/use`（严格校验、
+仅浏览器鉴权、调用 kernel `backend use`）；`/vm-bridge/state` 增加
+`session_vms`（当前会话可见=自己的+被授权共享的）、`backend_source`、
+`global_backend`、`session_backend`，新增 `compact=1` 轻量投影供会话 GUI
+轮询；`/vm-bridge/action` 的 `input` 动作先经 `parseUiInput` 白名单转成
+`input send` 参数，再记录虚拟反馈指针并广播，AI 工具与 GUI 共用同一审计
+和权限路径。工具表、路由表与 MCP 保持漂移测试一致。
+
+**Client（`plugin/client.js`）**：
+
+- `createVmStore` 为每个会话共享一个 `useSyncExternalStore` 快照与轮询器，
+  无订阅时停止轮询。
+- `conversation.view` 新增大视图 `SessionVmView`（实时画面、当前会话 VM
+  列表、后端选择/跟随全局、启停、暂停/恢复、关机、截图、删除、文字与
+  回车/Esc/Tab 按键、画面点击/双击/右键转 guest 坐标输入）；仅会话可见
+  VM，空态与未运行/暂停/不支持画面均有说明。
+- `sidebar.right.pane.tab` 新增可发现、可打开的右侧状态/实时预览标签；
+  `conversation.session.header.utilities` 新增 `running/total` 按钮；
+  `conversation.session.panel.environment.row` 新增总数、运行数、会话后端
+  三条监视行，不替换任何原生行，点击打开右侧标签。
+- 中英字典同步补齐全部新文案，GUI 继续只用 DSH 主题 token。
+
+**验证**：
+
+- Kernel：`vmbridge_tests --no-version` **126/126、1172 assertions** 全通过；
+  `tests/smoke.ps1` 的 CLI 会话 A/B 隔离、同会话显式覆盖、clear 场景通过；
+  `tests/mcp-client.mjs` 的 21 工具与会话后端/显式覆盖端到端通过。
+- 插件：Host/Render/WebSocket 测试 **45/45** 通过；新增输入白名单、会话后端
+  路由、compact 投影、大视图/右侧栏/头部/环境行 SSR 与注册测试、鼠标坐标
+  反算、加载失败/空态区分、会话共享选中等测试。
+- 真实 DSH Desktop（临时 `mock` 会话后端 + 两台 sandbox VM，测试后完整恢复
+  原 `%LOCALAPPDATA%\vmbridge`）：确认新视图页签/空态与实时大画面、
+  mock 上暂停→恢复、右侧“虚拟机状态”标签的统计/预览/快捷操作、头部
+  `running/total`、环境弹层三条实时监视、从右侧“跟随全局默认”后 VM 仍
+  可预览/操作（会话全局默认 VMware，VM 自身仍 mock）、画面点击产生
+  `input.send` move+click 审计、文字 `hello` + Enter 产生 `text` 审计。
+  测试后 CLI 复核原全局 backend、0 VM、0 audit 已恢复。
+
+**独立 UX 审查与修正**：运行中截图由独立 UX 审查子代理复核，确认入口、来源
+标识、状态覆盖、主题一致性和基础可访问性；同时指出首屏看不到操作控件、
+删除无二次确认、加载/失败/空态混淆、大视图与右侧栏选中不同步、画面加载
+失败无反馈、停止/关机缺说明等问题。已据此把主画面限制为 16:9 且高度不超过
+42vh/440px（全部操作和输入区在首屏内可见）、删除改为行内二次确认、加载
+失败显示重试而非空态（头部/环境行显示 `!` 与错误提示）、选中状态提升到
+会话共享 store、画面 `onError` 给出重试、按钮补充动作说明及 aria 状态。
+随后再次在运行中的 DSH Desktop 用一台临时 mock VM 验证新布局、删除确认→
+取消、右侧栏预览与后端说明，最后再次恢复原状态并清理测试数据。

@@ -42,17 +42,35 @@ const {
   GrantsTab,
   AuditTab,
   VmMark,
+  VmScreen,
+  SessionVmView,
+  SessionVmDashboard,
+  VmSidebarPanel,
+  VmSidebarTab,
+  VmHeaderButton,
+  VmEnvRow,
   pointerOverlayPosition,
+  guestPointFromPointer,
+  vmCapabilities,
+  sessionMachines,
+  backendName,
+  backendSourceLabel,
+  createVmStore,
   capabilityValueText,
   backendCapabilitySummary,
   formatSeconds,
   formatBytes,
   TABS,
   PANEL_ID,
+  SESSION_VIEW_ID,
+  RIGHT_TAB_KIND,
+  RIGHT_TAB_ID,
+  ENV_ROW_IDS,
   dictionaries,
 } = client.__internals
 
 const t = key => key
+const zhT = key => dictionaries.zh[key] ?? key
 
 const now = Date.now()
 
@@ -75,6 +93,57 @@ function sandboxVm(overrides = {}) {
     last_purpose: 'run the tests',
     backend_capabilities: { screenshot: 'full', input: 'full', create: true },
     ...overrides,
+  }
+}
+
+function sessionData(overrides = {}) {
+  const backendMock = {
+    id: 'mock',
+    display_name: 'Mock (test only)',
+    available: true,
+    implemented: true,
+    active: true,
+    capabilities: { create: true, screenshot: 'full', input: 'full', sandbox_disks: true },
+  }
+  const backendHyperv = {
+    id: 'hyperv',
+    display_name: 'Hyper-V',
+    available: false,
+    implemented: true,
+    active: false,
+    capabilities: { create: true, screenshot: 'full', input: 'full', sandbox_disks: true },
+  }
+  const mine = sandboxVm({ owner_session: 'session-a' })
+  const other = sandboxVm({ id: 'bbbbccccdddd', name: 'other-vm', owner_session: 'session-b' })
+  return {
+    session: 'session-a',
+    backend: backendMock,
+    backend_source: 'global',
+    global_backend: 'mock',
+    session_backend: null,
+    sandbox_only: false,
+    token: { level: 'admin' },
+    vm_counts: { owned: 1, owned_sandbox: 1, owned_persistent: 0 },
+    vms: [mine, other],
+    session_vms: [mine],
+    pointer_feedback: [],
+    backends: [backendHyperv, backendMock],
+    presets: [],
+    grants: [],
+    audit: [],
+    ...overrides,
+  }
+}
+
+function snapshotFor(data, overrides = {}) {
+  return { loading: false, data, error: null, receivedAt: 1700000000000, ...overrides }
+}
+
+function storeWithSnapshot(snapshot) {
+  return {
+    refresh: async () => snapshot,
+    subscribe: () => () => {},
+    getSnapshot: () => snapshot,
   }
 }
 
@@ -489,6 +558,303 @@ test('the panel renders its shell with all six tabs', () => {
   }
   // The panel starts by loading, not by showing a crash or empty table.
   assert.match(markup, /loading/)
+})
+
+test('guestPointFromPointer maps letterboxed preview clicks back to guest pixels', () => {
+  const image = { width: 1600, height: 1200 }
+  assert.deepEqual(
+    guestPointFromPointer(200, 150, { left: 0, top: 0, width: 400, height: 300 }, image),
+    { x: 800, y: 600 },
+  )
+  const wide = { left: 0, top: 0, width: 800, height: 300 }
+  assert.equal(guestPointFromPointer(0, 150, wide, image), null)
+  assert.equal(guestPointFromPointer(800, 150, wide, image), null)
+  assert.deepEqual(guestPointFromPointer(200, 150, wide, image), { x: 0, y: 600 })
+  assert.deepEqual(guestPointFromPointer(600, 150, wide, image), { x: 1599, y: 600 })
+  const tall = { left: 10, top: 20, width: 300, height: 600 }
+  assert.equal(guestPointFromPointer(160, 100, tall, image), null)
+  assert.deepEqual(guestPointFromPointer(160, 320, tall, image), { x: 800, y: 600 })
+})
+
+test('session helpers scope machines to the session and localize backend names', () => {
+  const data = sessionData()
+  const scoped = sessionMachines(data, 'session-a')
+  assert.equal(scoped.length, 1)
+  assert.equal(scoped[0].name, 'sandbox-demo')
+  const fallback = sessionMachines({ ...data, session_vms: undefined }, 'session-a')
+  assert.deepEqual(fallback.map(vm => vm.id), ['aabbccddeeff'])
+  assert.equal(vmCapabilities(scoped[0], data.backends).screenshot, 'full')
+  assert.equal(backendName('mock', data.backends, zhT), 'Mock（仅用于测试）')
+  assert.equal(backendName('hyperv', data.backends, zhT), 'Hyper-V')
+  assert.equal(backendName('custom', [{ id: 'custom', display_name: 'Custom remote' }], zhT), 'Custom remote')
+  assert.equal(backendSourceLabel('session', zhT), '仅本会话')
+  assert.equal(backendSourceLabel('global', zhT), '全局默认')
+  assert.equal(backendSourceLabel('default', zhT), '内置默认')
+})
+
+test('the top session view renders the live screen, controls and input composer', () => {
+  const data = sessionData()
+  const snapshot = snapshotFor(data)
+  const markup = renderToStaticMarkup(React.createElement(SessionVmDashboard, {
+    t: zhT,
+    sessionId: 'session-a',
+    vmStore: storeWithSnapshot(snapshot),
+    snapshot,
+  }))
+  assert.match(markup, /dsvmb_svRoot/)
+  assert.match(markup, /虚拟机画面/)
+  assert.match(markup, /sandbox-demo/)
+  assert.doesNotMatch(markup, /other-vm/)
+  assert.match(markup, /\/vm-bridge\/screenshot\?vm=aabbccddeeff/)
+  assert.match(markup, /实时画面/)
+  assert.match(markup, /暂停/)
+  assert.match(markup, /停止/)
+  assert.match(markup, /关机/)
+  assert.match(markup, /发送文字到虚拟机/)
+  assert.match(markup, /点击画面发送左键/)
+  assert.match(markup, /aria-label="当前会话后端"/)
+  assert.match(markup, /value="mock"/)
+  assert.doesNotMatch(markup, /跟随全局默认/)
+
+  const overridden = sessionData({ backend_source: 'session', session_backend: 'mock' })
+  const overriddenMarkup = renderToStaticMarkup(React.createElement(SessionVmDashboard, {
+    t: zhT,
+    sessionId: 'session-a',
+    vmStore: storeWithSnapshot(snapshotFor(overridden)),
+    snapshot: snapshotFor(overridden),
+  }))
+  assert.match(overriddenMarkup, /仅本会话/)
+  assert.match(overriddenMarkup, /跟随全局默认/)
+})
+
+test('the top session view has a purposeful empty state', () => {
+  const data = sessionData({ session_vms: [] })
+  const snapshot = snapshotFor(data)
+  const markup = renderToStaticMarkup(React.createElement(SessionVmDashboard, {
+    t: zhT, sessionId: 'session-a', vmStore: storeWithSnapshot(snapshot), snapshot,
+  }))
+  assert.match(markup, /dsvmb_svEmpty/)
+  assert.match(markup, /这个会话还没有虚拟机/)
+  assert.match(markup, /当前会话后端/)
+  assert.doesNotMatch(markup, /<img/)
+})
+
+test('the right sidebar status panel renders backend, counts and live preview', () => {
+  const data = sessionData()
+  const snapshot = snapshotFor(data)
+  const markup = renderToStaticMarkup(React.createElement(VmSidebarPanel, {
+    t: zhT, sessionId: 'session-a', vmStore: storeWithSnapshot(snapshot), snapshot,
+  }))
+  assert.match(markup, /dsvmb_side/)
+  assert.match(markup, /虚拟机状态/)
+  assert.match(markup, /aria-label="当前会话后端"/)
+  assert.match(markup, /<span[^>]*>1<\/span>/)
+  assert.match(markup, /运行中/)
+  assert.match(markup, /sandbox-demo/)
+  assert.match(markup, /dsvmb_sidePreview/)
+  assert.match(markup, /\/vm-bridge\/screenshot\?vm=aabbccddeeff/)
+  assert.match(markup, /暂停/)
+  assert.match(markup, /停止/)
+})
+
+test('header button and environment rows render compact live monitors', () => {
+  const data = sessionData()
+  const snapshot = snapshotFor(data)
+  const store = storeWithSnapshot(snapshot)
+  const header = renderToStaticMarkup(React.createElement(VmHeaderButton, {
+    t: zhT, sessionId: 'session-a', vmStore: store, onOpen: () => {},
+  }))
+  assert.match(header, /dsvmb_hdrBtn/)
+  assert.match(header, /1\/1/)
+  assert.match(header, /当前会话的虚拟机 · 1\/1/)
+
+  const rows = ['machines', 'running', 'backend'].map(kind => renderToStaticMarkup(
+    React.createElement(VmEnvRow, {
+      t: zhT,
+      sessionId: 'session-a',
+      vmStore: store,
+      kind,
+      onOpen: () => {},
+      dismissOverlay: () => {},
+    }),
+  )).join('')
+  assert.equal((rows.match(/data-session-panel-row=""/g) ?? []).length, 3)
+  assert.match(rows, /data-vm-bridge-row="machines"/)
+  assert.match(rows, /data-vm-bridge-row="running"/)
+  assert.match(rows, /data-vm-bridge-row="backend"/)
+  assert.match(rows, /data-row-part="icon"/)
+  assert.match(rows, /data-row-part="content"/)
+  assert.match(rows, /虚拟机/)
+  assert.match(rows, /运行中的虚拟机/)
+  assert.match(rows, /当前会话后端/)
+  assert.match(rows, /Mock（仅用于测试）/)
+  assert.equal((rows.match(/>1<\/span>/g) ?? []).length, 2)
+})
+
+test('session GUIs distinguish first-load failure from an empty session and expose retry', () => {
+  const failure = snapshotFor(null, { error: 'network down' })
+  const store = storeWithSnapshot(failure)
+  const main = renderToStaticMarkup(React.createElement(SessionVmDashboard, {
+    t: zhT, sessionId: 'session-a', vmStore: store, snapshot: failure,
+  }))
+  assert.match(main, /加载失败/)
+  assert.match(main, /network down/)
+  assert.match(main, />重试<\/button>/)
+  assert.doesNotMatch(main, /这个会话还没有虚拟机/)
+
+  const side = renderToStaticMarkup(React.createElement(VmSidebarPanel, {
+    t: zhT, sessionId: 'session-a', vmStore: store, snapshot: failure,
+  }))
+  assert.match(side, /加载失败/)
+  assert.match(side, /network down/)
+  assert.match(side, />重试<\/button>/)
+  assert.doesNotMatch(side, /当前会话还没有虚拟机/)
+
+  const header = renderToStaticMarkup(React.createElement(VmHeaderButton, {
+    t: zhT, sessionId: 'session-a', vmStore: store, onOpen: () => {},
+  }))
+  assert.match(header, /data-error="true"/)
+  assert.match(header, />!<\/span>/)
+  assert.match(header, /加载失败: network down/)
+
+  const rows = renderToStaticMarkup(React.createElement(VmEnvRow, {
+    t: zhT, sessionId: 'session-a', vmStore: store, kind: 'machines', onOpen: () => {}, dismissOverlay: () => {},
+  }))
+  assert.match(rows, /data-error="true"/)
+  assert.match(rows, />!<\/span>/)
+  assert.match(rows, /加载失败: network down/)
+})
+
+test('the session store shares selection between the big view and sidebar', () => {
+  const store = createVmStore()
+  const seen = []
+  const stop = store.subscribe('', () => seen.push(store.getSnapshot('').selectedVmId))
+  assert.equal(store.getSnapshot('').selectedVmId, null)
+  store.selectVm('', 'vm-b')
+  assert.deepEqual(seen, ['vm-b'])
+  assert.equal(store.getSnapshot('').selectedVmId, 'vm-b')
+  store.selectVm('', 'vm-b')
+  assert.equal(seen.length, 1)
+  stop()
+})
+
+test('client apply registers all session GUI seats through the optional right Sidebar services', () => {
+  const registered = []
+  const injected = []
+  const tabTypes = []
+  const openedTabs = []
+  let inspectProvider = null
+
+  const slots = {
+    inject(owner, callback) {
+      injected.push(owner)
+      return callback()
+    },
+    register(options, component) {
+      registered.push({ options, component })
+      return () => {}
+    },
+    entries(slotName) {
+      return registered
+        .filter(entry => entry.options.name === slotName)
+        .map(entry => ({ options: entry.options }))
+    },
+  }
+
+  const makeScope = () => ({
+    effect(fn) {
+      fn()
+      return () => {}
+    },
+    slots,
+    locale: {
+      register: () => () => {},
+      bind: () => zhT,
+    },
+    sidebarRightTabs: {
+      register(definition) {
+        tabTypes.push(definition)
+        return () => {}
+      },
+    },
+    sidebarRight: {
+      openTab(kind) {
+        openedTabs.push(kind)
+      },
+    },
+    cordisInspect: {
+      register(definition) {
+        inspectProvider = definition
+        return () => {}
+      },
+    },
+    get(name) {
+      return name === 'slots' ? slots : undefined
+    },
+  })
+
+  const rootScope = makeScope()
+  const root = {
+    effect: rootScope.effect,
+    slots,
+    locale: rootScope.locale,
+    get: rootScope.get,
+    inject(dependencies, callback) {
+      injected.push(...dependencies)
+      callback(makeScope())
+    },
+  }
+  client.apply(root)
+
+  const bySlot = name => registered.filter(entry => entry.options.name === name)
+  const view = bySlot('conversation.view')
+  assert.equal(view.length, 1)
+  assert.equal(view[0].options.id, SESSION_VIEW_ID)
+  assert.equal(view[0].options.order, 20)
+  assert.equal(view[0].options.label(), '虚拟机')
+  assert.equal(view[0].component, SessionVmView)
+
+  const right = bySlot('sidebar.right.pane.tab')
+  assert.equal(right.length, 1)
+  assert.equal(right[0].options.key, RIGHT_TAB_ID)
+  assert.equal(right[0].component, VmSidebarTab)
+  assert.equal(tabTypes.length, 1)
+  assert.equal(tabTypes[0].id, RIGHT_TAB_ID)
+  assert.equal(tabTypes[0].kind, RIGHT_TAB_KIND)
+  assert.equal(tabTypes[0].priority, 'extension')
+  assert.equal(tabTypes[0].title(), '虚拟机状态')
+  assert.equal(tabTypes[0].guide.length, 1)
+  assert.equal(tabTypes[0].guide[0].id, RIGHT_TAB_KIND)
+  assert.equal(tabTypes[0].guide[0].order, 80)
+  assert.equal(tabTypes[0].guide[0].icon, VmMark)
+
+  const header = bySlot('conversation.session.header.utilities')
+  assert.equal(header.length, 1)
+  assert.equal(header[0].options.id, 'vm-bridge-open')
+  assert.equal(header[0].options.order, 33)
+  assert.equal(header[0].component, VmHeaderButton)
+  header[0].options.inject().onOpen()
+  assert.deepEqual(openedTabs, [RIGHT_TAB_KIND])
+
+  const env = bySlot('conversation.session.panel.environment.row')
+  assert.deepEqual(env.map(entry => entry.options.order), [50, 51, 52])
+  assert.deepEqual(env.map(entry => entry.options.id), Object.values(ENV_ROW_IDS))
+  assert.deepEqual(env.map(entry => entry.options.inject().kind), ['machines', 'running', 'backend'])
+  assert.ok(env.every(entry => entry.component === VmEnvRow))
+  assert.ok(injected.includes('sidebarRightTabs'))
+  assert.ok(injected.includes('sidebarRight'))
+
+  assert.ok(inspectProvider)
+  const status = inspectProvider.query('status')
+  assert.equal(status.active, true)
+  assert.equal(status.conversationViewId, SESSION_VIEW_ID)
+  assert.equal(status.rightTabId, RIGHT_TAB_ID)
+  assert.equal(status.rightTabKind, RIGHT_TAB_KIND)
+  assert.equal(status.seats.conversationViewSeated, true)
+  assert.equal(status.seats.rightTabSeated, true)
+  assert.equal(status.seats.headerUtilitySeated, true)
+  assert.equal(status.seats.environmentRowsSeated, true)
+  assert.ok(status.routes.includes('/vm-bridge/backend/use'))
 })
 
 test('time and size formatters keep a stable placeholder', () => {

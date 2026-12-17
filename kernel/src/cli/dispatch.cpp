@@ -292,16 +292,23 @@ Json cmd_status(Context& ctx) {
   out["token"] = token_to_json(ctx.token);
 
   Backend* active = nullptr;
+  std::string active_source;
   try {
-    active = ctx.registry->active();
+    active = ctx.backend({}, &active_source);
   } catch (const Error&) {
     active = nullptr;
   }
   if (active != nullptr) {
     out["active_backend"] = active->describe(ctx.env());
+    out["active_backend_source"] = active_source;
   } else {
     out["active_backend"] = Json(nullptr);
+    out["active_backend_source"] = Json(nullptr);
   }
+  out["global_backend"] = ctx.globalBackendId();
+  const std::string session_backend = ctx.sessionBackendId();
+  out["session_backend"] =
+      session_backend.empty() ? Json(nullptr) : Json(session_backend);
 
   out["sandbox_only"] = meta_or(ctx, "sandbox_only", "0") == "1";
   out["config_dir"] = path_to_utf8(ctx.paths.config_dir);
@@ -318,13 +325,14 @@ Json cmd_status(Context& ctx) {
 
 Json cmd_backend_list(Context& ctx, const Args& args) {
   const bool available_only = args.flag("available-only");
-  const std::string active_id = [&]() -> std::string {
-    try {
-      return ctx.registry->active()->id();
-    } catch (const Error&) {
-      return {};
-    }
-  }();
+  std::string active_source;
+  Backend* effective = nullptr;
+  try {
+    effective = ctx.backend({}, &active_source);
+  } catch (const Error&) {
+    effective = nullptr;
+  }
+  const std::string active_id = effective != nullptr ? effective->id() : std::string();
 
   Json items = Json::array();
   for (const Backend* backend : ctx.registry->all()) {
@@ -337,15 +345,29 @@ Json cmd_backend_list(Context& ctx, const Args& args) {
   out["backends"] = std::move(items);
   out["default"] = kDefaultBackend;
   out["active"] = active_id;
+  out["source"] = active_source.empty() ? Json(nullptr) : Json(active_source);
+  out["global"] = ctx.globalBackendId();
+  const std::string session_backend = ctx.sessionBackendId();
+  out["session_backend"] =
+      session_backend.empty() ? Json(nullptr) : Json(session_backend);
   out["sandbox_only"] = meta_or(ctx, "sandbox_only", "0") == "1";
+  out["extension_diagnostics"] = ctx.registry->extension_diagnostics();
   return out;
 }
 
 Json cmd_backend_status(Context& ctx, const Args& args) {
   const std::string explicit_id = args.get("backend");
-  Backend* backend = ctx.backend(explicit_id);
+  std::string source;
+  Backend* effective = ctx.backend({}, &source);
+  Backend* backend = explicit_id.empty() ? effective : ctx.backend(explicit_id, &source);
   Json out = backend->describe(ctx.env());
-  out["active"] = explicit_id.empty() || explicit_id == backend->id();
+  out["active"] = backend->id() == effective->id();
+  out["source"] = source;
+  out["effective_backend"] = effective->id();
+  out["global_backend"] = ctx.globalBackendId();
+  const std::string session_backend = ctx.sessionBackendId();
+  out["session_backend"] =
+      session_backend.empty() ? Json(nullptr) : Json(session_backend);
   out["sandbox_only"] = meta_or(ctx, "sandbox_only", "0") == "1";
   return out;
 }
@@ -379,6 +401,158 @@ Json cmd_backend_test(Context& ctx, const Args& args) {
     }
   }
   return out;
+}
+
+Json cmd_backend_use(Context& ctx, const Args& args) {
+  const bool clear = args.flag("clear");
+  std::string backend_id = args.get("backend");
+  if (backend_id.empty()) backend_id = args.get("id");
+  if (clear && !backend_id.empty()) {
+    fail(ErrorCode::InvalidArgument,
+         "Use either a backend id or --clear, not both",
+         {{"option", "backend"}});
+  }
+  if (!clear && backend_id.empty()) {
+    fail(ErrorCode::InvalidArgument,
+         "backend use needs a backend id (or --clear to follow the global default)",
+         {{"option", "backend"}});
+  }
+
+  const std::string key = "session_backend:" + ctx.session;
+  Json warnings = Json::array();
+  if (clear) {
+    ctx.store->meta_set(key, "");
+  } else {
+    Backend* wanted = ctx.registry->find(backend_id);
+    if (wanted == nullptr) {
+      fail(ErrorCode::InvalidArgument, "Unknown backend: " + backend_id,
+           {{"backend", backend_id}});
+    }
+    if (!wanted->implemented()) {
+      warnings.push_back("backend '" + backend_id +
+                         "' is not implemented in this build; only availability is reported");
+    }
+    std::string reason;
+    if (wanted->implemented() && !wanted->available(&reason)) {
+      warnings.push_back("backend '" + backend_id +
+                         "' is not available on this host: " + reason);
+    }
+    ctx.store->meta_set(key, backend_id);
+  }
+
+  std::string source;
+  Backend* active = ctx.backend({}, &source);
+  const std::string selected = ctx.sessionBackendId();
+  Json out = Json::object();
+  out["session"] = ctx.session;
+  out["backend"] = active->describe(ctx.env());
+  out["active_backend"] = active->id();
+  out["source"] = source;
+  out["global_backend"] = ctx.globalBackendId();
+  out["session_backend"] = selected.empty() ? Json(nullptr) : Json(selected);
+  out["warnings"] = std::move(warnings);
+  out["cleared"] = clear;
+  return out;
+}
+
+Json cmd_backend_operations(Context& ctx, const Args& args) {
+  std::string filter = args.get("backend");
+  if (filter.empty()) filter = args.get("id");
+  Json items = Json::array();
+  for (const Backend* backend : ctx.registry->all()) {
+    if (!filter.empty() && backend->id() != filter) continue;
+    Json item = Json::object();
+    item["id"] = backend->id();
+    item["display_name"] = backend->display_name().empty()
+                               ? I18n::instance().t(backend->display_key(), backend->id())
+                               : backend->display_name();
+    item["origin"] = backend->origin();
+    Json operations = Json::array();
+    for (const auto& operation : backend->extension_operations()) {
+      operations.push_back(backend_operation_to_json(operation));
+    }
+    item["operations"] = std::move(operations);
+    items.push_back(std::move(item));
+  }
+  if (!filter.empty() && items.empty()) {
+    fail(ErrorCode::NotFound, "Unknown backend: " + filter, {{"backend", filter}});
+  }
+  Json out = Json::object();
+  out["backends"] = std::move(items);
+  if (!filter.empty()) out["backend"] = filter;
+  return out;
+}
+
+Json cmd_backend_call(Context& ctx, const Args& args) {
+  std::string backend_id = args.get("backend");
+  if (backend_id.empty()) backend_id = args.get("id");
+  std::string operation = args.get("operation");
+  if (operation.empty() && args.positionals().size() > 3) {
+    operation = args.positionals()[3];
+  }
+  if (operation.empty()) {
+    fail(ErrorCode::InvalidArgument,
+         "backend call needs an operation name", {{"option", "operation"}});
+  }
+  Backend* backend = ctx.backend(backend_id);
+  bool supported = false;
+  for (const auto& candidate : backend->extension_operations()) {
+    if (candidate.name == operation) {
+      supported = true;
+      break;
+    }
+  }
+  if (!supported) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' does not provide the operation " + operation,
+         {{"backend", backend->id()}, {"operation", operation},
+          {"hint", "run `vmbridge backend operations --backend " + backend->id() + "`"}});
+  }
+  if (!backend->implemented()) {
+    fail(ErrorCode::BackendUnsupported,
+         "Backend '" + backend->id() + "' is not implemented in this build",
+         {{"backend", backend->id()}});
+  }
+  std::string unavailable;
+  if (!backend->available(&unavailable)) {
+    fail(ErrorCode::BackendUnavailable,
+         "Backend '" + backend->id() + "' is not available: " + unavailable,
+         {{"backend", backend->id()}, {"reason", unavailable}, {"available", false}});
+  }
+  Json call_args = Json::object();
+  if (const auto raw = args.maybe("args"); raw && !raw->empty()) {
+    try {
+      call_args = Json::parse(*raw);
+    } catch (...) {
+      fail(ErrorCode::InvalidArgument, "--args must be a JSON object",
+           {{"option", "args"}});
+    }
+    if (!call_args.is_object()) {
+      fail(ErrorCode::InvalidArgument, "--args must be a JSON object",
+           {{"option", "args"}});
+    }
+  }
+  const std::string privilege_op = "operation:" + operation;
+  const PrivilegeLevel required = backend->required_privilege(privilege_op);
+  const Json privileges = privilege_snapshot(ctx.token, required);
+  Json audit_args = Json::object();
+  audit_args["backend"] = backend->id();
+  audit_args["operation"] = operation;
+  audit_args["args"] = call_args;
+  Operation audit(ctx, "backend.call", "", args.get("purpose"), audit_args);
+  try {
+    gate_privilege(ctx, backend, privilege_op);
+    const Json data = backend->invoke_extension(ctx.env(), operation, call_args);
+    Json out = Json::object();
+    out["backend"] = backend->id();
+    out["operation"] = operation;
+    out["data"] = data;
+    audit.success(out, privileges);
+    return out;
+  } catch (const Error& failure) {
+    audit.failure(failure, privileges);
+    throw;
+  }
 }
 
 Json cmd_privilege_status(Context& ctx) {
@@ -2128,7 +2302,9 @@ std::string builtin_help() {
       "Getting started\n"
       "  status                        Show the active backend, access level and machine counts\n"
       "  setup                         Choose which virtualization software to use\n"
-      "  backend list|status|test      See which backends are installed and what they can do\n"
+      "  backend list|status|test       See which backends are installed and what they can do\n"
+      "  backend operations|call        Inspect and run operations provided by backend extensions\n"
+      "  backend use <id>              Use this backend for the current session (--clear resets)\n"
       "  help                          Show this text\n"
       "\n"
       "Machines\n"
@@ -2311,6 +2487,9 @@ Json dispatch_command_inner(Context& ctx, const Args& raw_args) {
     if (sub == "list") return cmd_backend_list(ctx, args);
     if (sub == "status") return cmd_backend_status(ctx, args);
     if (sub == "test") return cmd_backend_test(ctx, args);
+    if (sub == "use") return cmd_backend_use(ctx, args);
+    if (sub == "operations") return cmd_backend_operations(ctx, args);
+    if (sub == "call") return cmd_backend_call(ctx, args);
     fail(ErrorCode::InvalidArgument, "Unknown backend subcommand: " + sub, {{"verb", sub}});
   }
   if (group == "privilege") {
