@@ -630,7 +630,7 @@ test('backend setup route persists PVE settings and never returns the token', as
   }
 })
 
-test('locale resource files keep aligned keys and document the setup hint', () => {
+test('plugin metadata stays aligned, user-facing and free of duplicated GUI copy', () => {
   const load = name => JSON.parse(readFileSync(new URL(`../locale/${name}`, import.meta.url), 'utf8'))
   const zhLocale = load('zh-CN.json')
   const enLocale = load('en.json')
@@ -641,11 +641,14 @@ test('locale resource files keep aligned keys and document the setup hint', () =
   }
   assert.deepEqual(paths(zhLocale).sort(), paths(enLocale).sort())
   for (const locale of [zhLocale, enLocale]) {
-    assert.match(locale.note.backend_hint, /vmbridge setup --backend/)
-    for (const key of ['title', 'select', 'fields', 'save', 'saved', 'failed', 'token_hint']) {
-      assert.equal(typeof locale.setup[key], 'string')
-      assert.ok(locale.setup[key].length > 0)
-    }
+    // Only the metadata DSH actually consumes lives here; the GUI copy belongs
+    // to the client dictionaries and is covered by the render tests.
+    assert.deepEqual(Object.keys(locale).sort(), ['meta'])
+    assert.equal(typeof locale.meta.title, 'string')
+    assert.ok(locale.meta.title.length > 0)
+    assert.equal(typeof locale.meta.description, 'string')
+    assert.ok(locale.meta.description.length > 20)
+    assert.equal(locale.meta.detail, 'docs/DETAIL.md')
   }
 })
 

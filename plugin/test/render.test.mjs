@@ -43,6 +43,8 @@ const {
   AuditTab,
   VmMark,
   pointerOverlayPosition,
+  capabilityValueText,
+  backendCapabilitySummary,
   formatSeconds,
   formatBytes,
   TABS,
@@ -95,6 +97,17 @@ test('virtual pointer coordinates follow the letterboxed thumbnail', () => {
   const tall = pointerOverlayPosition({ x: 0, y: 0 }, { width: 600, height: 900 })
   assert.equal(tall.left, 25)
   assert.equal(tall.top, 0)
+})
+
+test('capability badges and summaries read as plain language', () => {
+  const identity = key => key
+  const caps = { create: true, screenshot: 'full', sandbox_disks: false }
+  const summary = backendCapabilitySummary(caps, identity)
+  assert.match(summary, /cap\.create=label\.yes/)
+  assert.match(summary, /cap\.screen=full/)
+  assert.match(summary, /cap\.preset_clone=label\.no/)
+  assert.equal(capabilityValueText(undefined, identity), '---')
+  assert.equal(backendCapabilitySummary(null, identity), '---')
 })
 
 test('the mark renders as a themed svg', () => {
@@ -235,6 +248,9 @@ test('the preset table formats sizes and shows the empty state', () => {
   assert.match(markup, /tools:base/)
   assert.match(markup, /2\.0 GB/)
   assert.match(markup, />3</)
+  assert.match(markup, /label\.id/)
+  assert.match(markup, /label\.title/)
+  assert.match(markup, /label\.tags/)
 
   const empty = renderToStaticMarkup(React.createElement(PresetTable, { t, presets: [] }))
   assert.match(empty, /empty\.presets/)
@@ -381,6 +397,7 @@ test('client zh and en dictionaries keep the same keys', () => {
   assert.deepEqual(Object.keys(dictionaries.zh).sort(), Object.keys(dictionaries.en).sort())
   for (const dictionary of [dictionaries.zh, dictionaries.en]) {
     assert.match(dictionary['note.backend_hint'], /vmbridge setup --backend/)
+    assert.ok(dictionary['note.pointer_hint'].length > 10)
     for (const key of [
       'setup.title',
       'setup.select',
@@ -390,11 +407,30 @@ test('client zh and en dictionaries keep the same keys', () => {
       'setup.token_hint',
       'setup.node',
       'setup.storage',
+      'setup.import_storage',
+      'setup.import_storage_hint',
       'setup.bridge',
       'setup.insecure',
       'setup.save',
       'setup.saved',
       'setup.failed',
+    ]) {
+      assert.equal(typeof dictionary[key], 'string', `${key} must exist`)
+      assert.ok(dictionary[key].length > 0)
+    }
+    for (const key of [
+      'label.title',
+      'label.tags',
+      'label.vm',
+      'label.all_vms',
+      'label.remaining_inline',
+      'cap.create',
+      'cap.configure',
+      'cap.snapshot',
+      'cap.remote_connect',
+      'cap.screen',
+      'cap.input',
+      'cap.preset_clone',
     ]) {
       assert.equal(typeof dictionary[key], 'string', `${key} must exist`)
       assert.ok(dictionary[key].length > 0)
@@ -420,7 +456,7 @@ test('the grants and audit tabs render rows and empty states', () => {
   )
   assert.match(grants, /session-a/)
   assert.match(grants, /session-b/)
-  assert.match(grants, /all/)
+  assert.match(grants, /label\.all_vms/)
 
   const audit = renderToStaticMarkup(
     React.createElement(AuditTab, {
@@ -432,6 +468,7 @@ test('the grants and audit tabs render rows and empty states', () => {
   )
   assert.match(audit, /vm\.create/)
   assert.match(audit, /create it/)
+  assert.match(audit, /label\.vm/)
 
   assert.match(
     renderToStaticMarkup(React.createElement(GrantsTab, { t, grants: [] })),

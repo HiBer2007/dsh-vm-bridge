@@ -560,3 +560,39 @@ Computer Use 的 Windows 输入是窗口消息（后台）或 `SendInput`（显�
 验证：插件 Host/Render/WebSocket 测试 **33/33** 通过，新增纯函数 owner 生命周期、
 letterbox 坐标映射、handle 控制消息、真实 mock VM 输入→state pointer→turn/end
 清理检查；kernel `vmbridge` 重建。明确不是多独立指针/多点触摸注入。
+
+### GUI 与语言文件大重写（2026-12-17）
+
+**问题盘点**：GUI 字典内联在 `plugin/client.js`，而 `plugin/locale/*.json`
+里还躺着一份从未被加载的重复 GUI 键；上一轮加的 `setup.import_storage`
+三个键只写进了后者，运行界面因此直接显示原始键名；`PresetTable` 表头
+硬编码中文（英文界面不会切换）；`VmTable`/`AuditTab` 硬编码 `ID`/`VM`；
+后端能力徽章是英文术语 `screenshot=full` 这类开发者口吻；内核 i18n 的
+`label.*`/`milestone.*` 是无人引用的死键。
+
+**GUI 重写**（`plugin/client.js` + `plugin/locale/*.json`）：
+
+- 两份字典整体重写为面向用户的口吻：标签页改为 概览/虚拟机/预设磁盘/
+  后端/跨会话共享/操作记录；状态用 已关机/运行中/已暂停/已休眠；
+  `常规→持久`、`不弃用→长期保留`、`令牌→当前权限`、`剩余→剩余时间`。
+- 空态从"没有数据"改为给出下一步动作；`--purpose` 语义改为"用途"。
+- 能力徽章本地化（`cap.*` 键 + 是/否 替代 true/false），摘要同步本地化。
+- 修正全部硬编码表头（`label.id/title/tags/vm`）；授权范围 `all` 也走字典。
+- 监视页在存在虚拟反馈指针时显示一行提示，解释光标含义。
+- `plugin/locale/*.json` 瘦身为 DSH 实际消费的 `meta`（标题/描述/详情
+  文档），描述改为用户口吻；host 测试改为锁定"仅 meta、双语键对齐"。
+
+**CLI 语言重写**（`kernel/res/i18n/{en,zh-CN}.json` + `builtin_help`）：
+
+- `help.usage` 两语全部重写并按任务分组：快速上手/虚拟机/快照/画面与
+  操作/客户机代理/磁盘共享与维护/其他，说明列由脚本统一对齐；中文版
+  与英文版保持同样的命令记号（smoke 断言的 token 全部保留）。
+- `builtin_help()` 的内置英文回退与 en.json 逐行同步（此前已过期，缺
+  guest/connect info/--no-wipe 等）。
+- 删除无人引用的 `label.*`/`milestone.*` 死键；`backend.*` 显示名保留，
+  中文恢复 Windows 沙盒/Mock（仅用于测试）。
+
+验证：插件 Host/Render/WebSocket 测试 **34/34** 通过（新增能力摘要纯函数
+与表头键断言，修正 grant 范围断言）；kernel `unit`+`mcp_client` 通过；
+手工核对 `help`/`--lang zh-CN` 输出对齐与全部 smoke token；未运行含
+UAC 往返的 `cli_smoke`。

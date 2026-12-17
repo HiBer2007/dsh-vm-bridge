@@ -101,6 +101,23 @@ owner Session ids. True simultaneous independent pointers would need guest
 Windows touch/pointer injection or separate desktops and are explicitly out of
 scope here.
 
+## Languages
+
+All user-facing copy lives in two places and nothing is duplicated between
+them:
+
+* the GUI dictionaries (`zh` and `en` at the top of `client.js`) own every
+  label, empty state, hint and setup form string. Both languages carry exactly
+  the same key set, and the render test fails if a key is missing on either
+  side. No table header or badge is hardcoded in a component.
+* `locale/*.json` holds only the plugin metadata the DSH plugin manager shows
+  (title, description, detail document link).
+
+The panel copy is written for the person at the keyboard, not for the
+developer: capabilities read as "Screen / Keyboard & mouse / Snapshots" instead
+of `screenshot=full`, booleans render as yes/no, empty states say what to do
+next, and states use everyday words (Powered off, Hibernated, Time left).
+
 ## Configuration
 
 The row accepts (all optional):

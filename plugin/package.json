@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-vm-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Unified virtual machine control for DeepSeek Harness: 20 session-scoped tools over the vmbridge kernel, a management UI, and an always-on sandbox-first system prompt.",
+  "description": "Create and drive virtual machines from DeepSeek Harness: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with preset disks, sandbox expiry, a live screen preview and a management panel.",
   "license": "LGPL-3.0-only",
   "repository": {
     "type": "git",

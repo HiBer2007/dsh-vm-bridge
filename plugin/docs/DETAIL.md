@@ -14,9 +14,10 @@ operation, so CLI, MCP and plugin behaviour cannot drift apart.
   query/register/remove, backend status, audit, grants and privilege elevation.
   Every call requires a short `purpose` that is shown in the tool card and
   written to the audit trail.
-- **Management panel** (left sidebar, six tabs): monitor with live previews and
-  sandbox countdowns, VM list, read-only preset catalogue, backend capability
-  matrix with a setup wizard, grants, and audit records.
+- **Management panel** (left sidebar, six tabs): an overview with live previews,
+  sandbox countdowns and a pointer hint, the machine list, a read-only preset
+  catalogue, backend cards with a setup form, shared access across sessions, and
+  the activity log.
 - **Live previews** over a cookie-authenticated WebSocket that pushes PNG frames;
   the single-image HTTP route remains as fallback.
 - **Virtual pointer feedback** on each VM preview: after `vm_input_send` moves,

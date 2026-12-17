@@ -1,76 +1,7 @@
 {
   "meta": {
-    "title": "虚拟机桥接",
-    "description": "通过 vmbridge 内核创建与操作虚拟机：20 个会话作用域工具，覆盖 Hyper-V、VMware、VirtualBox、QEMU/VNC、Proxmox VE 与 Windows 沙盒，并提供只读预设磁盘、沙箱到期自动销毁、画面截图、键鼠注入、管理界面，以及始终生效的沙箱优先系统提示词。",
-    "detail": "docs/DETAIL.md"
-  },
-  "panel": {
     "title": "虚拟机",
-    "monitor": "监视",
-    "list": "虚拟机列表",
-    "presets": "预设磁盘",
-    "backend": "后端设置",
-    "grants": "授权管理",
-    "audit": "操作审计"
-  },
-  "action": {
-    "start": "启动",
-    "stop": "停止",
-    "shutdown": "关机",
-    "delete": "删除",
-    "capture": "截图",
-    "refresh": "刷新"
-  },
-  "label": {
-    "sandbox": "沙箱",
-    "persistent": "常规",
-    "expires_in": "剩余 {time}",
-    "no_expiry": "不弃用",
-    "my_vms": "我的",
-    "all_vms": "全部可见",
-    "owner": "属主",
-    "id": "ID",
-    "name": "名称",
-    "available": "可用",
-    "implemented": "已实现",
-    "modes": "模式",
-    "reason": "原因",
-    "active": "当前",
-    "capability_summary": "能力"
-  },
-  "note": {
-    "backend_hint": "在此页选择后端并填写连接设置，保存会调用内核的 setup 并刷新状态；仍可在内核侧执行 `vmbridge setup --backend <id>`。"
-  },
-  "setup": {
-    "title": "后端设置向导",
-    "select": "选择后端",
-    "fields": "连接设置",
-    "endpoint": "Endpoint",
-    "placeholder_endpoint": "https://pve.example:8006",
-    "placeholder_remote_endpoint": "host 或 https://host:port",
-    "token": "API token",
-    "placeholder_token": "user@realm!tokenid=secret",
-    "token_hint": "密码输入框不会回显已有 token；token 只提交到受鉴权的 Host 路由，不写入页面 state 或日志，提交后立即清空输入。留空可保持已有 token。",
-    "node": "节点（node）",
-    "placeholder_node": "pve1",
-    "storage": "存储（storage）",
-    "placeholder_storage": "local-lvm",
-    "import_storage": "导入存储（import storage）",
-    "placeholder_import_storage": "local",
-    "import_storage_hint": "用于上传本地预设的 PVE 存储，需启用 Import 内容类型；留空保持默认值 local。",
-    "bridge": "网桥（bridge）",
-    "placeholder_bridge": "vmbr0",
-    "insecure": "跳过 TLS 证书校验（insecure）",
-    "optional": "可选，留空保持已有设置或内核默认值",
-    "pve_note": "Proxmox VE 需要远程 endpoint 与 API token；node、storage、import storage、bridge 可选。",
-    "hyperv_note": "Hyper-V 可填写远程 endpoint；留空使用本地 Hyper-V 设置。",
-    "local_note": "QEMU / VMware / VirtualBox 通常使用本地配置；endpoint 可选，留空即可。",
-    "no_remote_note": "此后端不需要远程连接设置；选择并保存即可切换。",
-    "save": "保存并切换",
-    "saving": "正在保存…",
-    "saved": "已保存，后端状态已刷新",
-    "warnings": "内核提示",
-    "failed": "保存失败",
-    "need_backend": "请先选择后端"
+    "description": "创建并操控虚拟机：支持 Hyper-V、VMware、VirtualBox、QEMU、Proxmox VE 与 Windows 沙盒；提供沙箱到期自动清理、预设磁盘、实时画面预览，以及可直接交给助手使用的整套工具。",
+    "detail": "docs/DETAIL.md"
   }
 }
