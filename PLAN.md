@@ -663,3 +663,32 @@ UAC 往返的 `cli_smoke`。
 会话共享 store、画面 `onError` 给出重试、按钮补充动作说明及 aria 状态。
 随后再次在运行中的 DSH Desktop 用一台临时 mock VM 验证新布局、删除确认→
 取消、右侧栏预览与后端说明，最后再次恢复原状态并清理测试数据。
+
+### 后端扩展 ABI 与平台分层集成复测（2026-12-17）
+
+另一会话完成并提交 `bc7ebf6 feat: add extensible backend ABI and session-scoped VM GUI`：
+
+- 公开 ABI v1（`kernel/include/vmbridge/backend_plugin.h`、`vmb_backend_entry`
+  → `describe_json`/`call_json`），CMake 产出 `vmbridge-backend-example.dll`
+  并放到可执行文件旁的 `backends/`；内核在加载时校验 ABI、包装为普通
+  `Backend`，`backend list/status` 标出 `origin: extension` 与扩展操作清单。
+- CLI `backend operations` / `backend call` 与 MCP/插件工具
+  `vm_backend_operations` / `vm_backend_call` 形成通用扩展入口，插件工具总数
+  23；CMake 分为 `vmb_core_objects`、`vmb_platform_win` 与组合目标，动态库
+  加载通过 `src/platform/platform.hpp`。
+- 本轮集成：重新构建全部目标；`vmbridge_tests --no-version` **126/126、
+  1200 assertions** 全通过；CLI smoke 通过；MCP 客户端 **23 工具**、扩展动态
+  加载/操作调用/参数校验通过；`extension_smoke.ps1` 对构建产物与打包产物
+  均通过（发现扩展、manifest、echo、创建/启动/状态/删除、坏 ABI 拒绝且不
+  影响正常扩展）。
+- 插件打包更新：将新 `vmbridge.exe`、i18n 与
+  `backends/vmbridge-backend-example.dll` 同步至 `plugin/bin/`；`package.json`
+  与 lock 升至 **0.4.0**，`files` 纳入 `bin/backends/*.dll`，`npm pack
+  --dry-run` 确认 DLL 在包内；插件中英元数据补充原生扩展描述。
+  宿主/Render/WebSocket **45/45** 通过（以 `plugin/bin/vmbridge.exe` 为
+  kernel，工具目录与内核 MCP 23 工具对齐）。
+- 热重载当前 DSH Desktop：`include:vm-bridge` 为 enabled / active，客户端
+  会话视图/右侧状态/环境条目及页头按钮仍全部就位；实际打开左侧「虚拟机」
+  的「后端」页，可见动态发现并标记为“已安装/可用”的
+  **Example extension (example)**，与其余内置后端并列。真实内核状态保持
+  原基线：全局后端 `vmware`、会话覆盖空、0 VM、0 audit。

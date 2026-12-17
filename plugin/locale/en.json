@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Virtual machines",
-    "description": "Create and drive virtual machines: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with a live session console, right-side status and preview, and per-session or per-operation backend choice.",
+    "description": "Create and drive virtual machines: Hyper-V, VMware, VirtualBox, QEMU, Proxmox VE or Windows Sandbox, with a live session console, per-session or per-operation backend choice, and dynamically loaded native backend extensions with custom operations.",
     "detail": "docs/DETAIL.md"
   }
 }

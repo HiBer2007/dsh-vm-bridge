@@ -15,7 +15,7 @@ plan; this file documents how to build, run and test what exists today.
 | M1 | cross-session grants, sandbox janitor (lazy + `janitor` command), `privilege elevate` uac-self round-trip, `privilege grant-group` | **done** |
 | M2 | preset disks: registration metadata, read-only hardening + digest verification, differencing clones, 8 filter dimensions | **done** |
 | M3 | screen capture and input injection: RFB 3.8 client, in-process test RFB server, PNG via WIC | **done** |
-| M4 | `vmbridge mcp` stdio server: 21 tools, purpose enforcement, session scoping | **done** |
+| M4 | `vmbridge mcp` stdio server: 23 tools, purpose enforcement, session scoping | **done** |
 | M5 | DSH plugin host half (tools, projections, delegate elevation) | **done** |
 | M6 | DSH plugin client half (six-tab panel, sidebar, i18n, render tests) | **done** |
 | M7 | Hyper-V, VMware, VirtualBox, QEMU, PVE, Windows Sandbox backends | **done** — all seven backends implemented; VMware/QEMU/VirtualBox tested on real installations, PVE tested against a fake HTTPS API + VNC-over-WebSocket server, Hyper-V untested on a Home host without `vmms` |
@@ -219,7 +219,7 @@ privilege gate therefore behave identically on both channels.
 | Method | Behaviour |
 |---|---|
 | `initialize` | Echoes a supported `protocolVersion` (2025-06-18, 2025-03-26, 2024-11-05) or the newest one, advertises `capabilities.tools` |
-| `tools/list` | The 21 `vm_*` tools with JSON Schemas |
+| `tools/list` | The 23 `vm_*` tools with JSON Schemas |
 | `tools/call` | Runs the tool; failures come back as `isError: true` with a JSON payload carrying `error.code` |
 | `ping` | Empty result |
 | `resources/list`, `prompts/list` | Empty lists (probing clients stay happy) |

@@ -4,7 +4,7 @@
 
 > 状态：**M0–M7 已完成，M8 主体已落地，会话级 GUI 与后端选择已补齐**。7 个后端均提供真实实现，并补齐了 VM 快照、M8 Guest Agent（`vmbr-agent`）、Hyper-V WMI 原生画面/键鼠、VirtualBox 条件 VNC 扩展支持、QEMU over SSH 远程模式、PVE noVNC 票据与本地预设上传导入、插件后端设置向导、CLI delegate 回退与 WebSocket 实时画面流。已在本机实测：**VMware Workstation 17.6.4**、**VirtualBox 7.2.24**、**QEMU 11.1.4**（TUNA/ MSYS2）；**PVE** 用 fake HTTPS API + VNC-over-WebSocket 服务测试。Hyper-V 因本机 Windows 11 家庭版没有 `vmms` 服务，只完成实现与静态/纯函数测试。
 >
-> 最终验证（2026-12-17）：Kernel 单元测试 **126 cases / 1172 assertions** 全通过；CLI smoke 与 MCP 客户端端到端全通过；插件 Host/Render/WebSocket 测试 **45/45** 通过；真实 DSH Desktop 中用临时 mock VM 实测了顶部实时大画面、右侧状态/预览、环境监视条目、鼠标与文字输入、删除二次确认以及会话级后端覆盖，随后已完整恢复原内核状态。
+> 最终验证（2026-12-17）：Kernel 单元测试 **126 cases / 1200 assertions** 全通过；CLI smoke、扩展冒烟（动态加载示例 DLL、调用自定义操作及 ABI 不兼容拒绝）与 **23 个工具**的 MCP 客户端端到端全通过；插件 Host/Render/WebSocket 测试 **45/45** 通过；真实 DSH Desktop 中用临时 mock VM 实测了顶部实时大画面、右侧状态/预览、环境监视条目、鼠标与文字输入、删除二次确认以及会话级后端覆盖，随后已完整恢复原内核状态。
 
 ## 特性（设计目标）
 
@@ -65,8 +65,8 @@ DSH → **Plugins** → **Add plugin** 选择本仓库的 `plugin/` 目录（或
 | 方式 | 入口 | 说明 |
 |---|---|---|
 | CLI | `vmbridge <group> <verb>` | 全部能力，JSON 信封输出 |
-| MCP | `vmbridge mcp` | 21 个 `vm_*` 工具，与 CLI 同一条实现 |
-| DSH 插件 | 顶部「虚拟机」视图 + 左侧栏「虚拟机」管理面板 + 右侧状态标签 | 21 个工具 + 全屏实时画面与直接输入 + 管理界面（监视/列表/预设/后端/授权/审计）+ 受鉴权的画面与输入路由 |
+| MCP | `vmbridge mcp` | 23 个 `vm_*` 工具，与 CLI 同一条实现 |
+| DSH 插件 | 顶部「虚拟机」视图 + 左侧栏「虚拟机」管理面板 + 右侧状态标签 | 23 个工具 + 全屏实时画面与直接输入 + 管理界面（监视/列表/预设/后端/授权/审计）+ 受鉴权的画面与输入路由 |
 
 插件面板的六个页签：**监视**（VM 卡片 + 画面 + 沙箱倒计时）、**虚拟机列表**（跨会话可见，含属主）、**预设磁盘**、**后端设置**（能力矩阵与所需权限）、**授权管理**、**操作审计**（含每次调用的 purpose）。
 

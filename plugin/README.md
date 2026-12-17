@@ -184,6 +184,9 @@ The row accepts (all optional):
 * Windows. The kernel is a native executable.
 * The `vmbridge` kernel binary. Build it with `cmake --build kernel/build` (see
   `kernel/README.md`), or ship it under `plugin/bin/`.
+* Native backend extensions are ordinary shared libraries under `bin/backends/`
+  next to `vmbridge.exe` (or the directory named by `VMBRIDGE_BACKEND_DIR`).
+  The build stages the reference `vmbridge-backend-example.dll` there.
 * Hyper-V, VMware, VirtualBox, QEMU or PVE for real VMs; the `mock` backend works
   without any hypervisor for trying the plugin out.
 
